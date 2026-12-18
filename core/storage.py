@@ -1,0 +1,369 @@
+import hashlib
+import re
+from difflib import SequenceMatcher
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from contextlib import contextmanager
+
+from .schedule import pause_reason
+
+
+class PlanRevisionConflict(RuntimeError):
+    pass
+
+
+class MissStorage:
+    """Independent SQLite store. Conversation text is never retained here."""
+
+    def __init__(self, db_path):
+        self.db_path = os.fspath(db_path)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        self._lock = threading.RLock()
+        self._init()
+
+    @contextmanager
+    def conn(self, write=False):
+        with self._lock:
+            db = sqlite3.connect(self.db_path, timeout=20)
+            db.row_factory = sqlite3.Row
+            try:
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+                if write:
+                    db.commit()
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+    def _init(self):
+        with self.conn(True) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS plans(
+                    umo TEXT NOT NULL, plan_date TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    summary TEXT NOT NULL DEFAULT '', PRIMARY KEY(umo, plan_date));
+                CREATE TABLE IF NOT EXISTS opportunities(
+                    opportunity_id TEXT PRIMARY KEY, umo TEXT NOT NULL, plan_date TEXT NOT NULL,
+                    planned_at REAL NOT NULL, expires_at REAL NOT NULL, topic TEXT NOT NULL DEFAULT '',
+                    rationale TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, attempt_id TEXT,
+                    delivery_ref TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS idx_miss_due ON opportunities(status, planned_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_miss_attempt ON opportunities(attempt_id) WHERE attempt_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS by_contact ON opportunities(umo, plan_date);
+                CREATE TABLE IF NOT EXISTS contacts(
+                    umo TEXT PRIMARY KEY, frequency TEXT NOT NULL DEFAULT '均衡', enabled INTEGER NOT NULL DEFAULT 1,
+                    timezone TEXT, preference TEXT NOT NULL DEFAULT '', last_inbound REAL NOT NULL DEFAULT 0,
+                    last_sent REAL NOT NULL DEFAULT 0, unanswered INTEGER NOT NULL DEFAULT 0,
+                    paused INTEGER NOT NULL DEFAULT 0, last_jev REAL NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS plan_retries(umo TEXT NOT NULL,plan_date TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_retry REAL NOT NULL DEFAULT 0,deadline REAL NOT NULL DEFAULT 0,last_reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(umo,plan_date));
+                CREATE TABLE IF NOT EXISTS audits(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, umo_hash TEXT NOT NULL,
+                    stage TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '');
+            """)
+            self._add_columns(db, 'contacts', {
+                'user_id': "TEXT NOT NULL DEFAULT ''", 'bot_id': "TEXT NOT NULL DEFAULT ''",
+                'platform': "TEXT NOT NULL DEFAULT ''", 'generation': 'INTEGER NOT NULL DEFAULT 0',
+                'evaluate_at': 'REAL NOT NULL DEFAULT 0', 'topic': "TEXT NOT NULL DEFAULT ''",
+                'followup': "TEXT NOT NULL DEFAULT ''", 'follow_status': "TEXT NOT NULL DEFAULT ''",
+                'display_name': "TEXT NOT NULL DEFAULT ''", 'in_whitelist': 'INTEGER NOT NULL DEFAULT 0'})
+            self._add_columns(db, 'opportunities', {
+                'reserved_at': 'REAL', 'generation': 'INTEGER', 'invalid_if': "TEXT NOT NULL DEFAULT ''",
+                'source': "TEXT NOT NULL DEFAULT ''", 'body_hash': 'TEXT', 'kind': "TEXT NOT NULL DEFAULT 'daily'",
+                'evaluation_attempts': 'INTEGER NOT NULL DEFAULT 0', 'next_evaluation_at': 'REAL NOT NULL DEFAULT 0'})
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_send ON opportunities(umo) WHERE status='SENDING'")
+            # Drafts are regenerated from current history at send time; remove any legacy persisted copies.
+            db.execute("UPDATE opportunities SET draft='' WHERE draft!=''")
+            # Remove canceled revision snapshots and duplicate still-pending topics left by older builds.
+            db.execute("DELETE FROM opportunities WHERE status='CANCELLED' AND reason='plan_revised'")
+            pending=db.execute("SELECT opportunity_id,umo,plan_date,topic FROM opportunities WHERE status='PENDING' ORDER BY umo,plan_date,planned_at,created_at").fetchall()
+            kept={}
+            for row in pending:
+                text=str(row['topic'] or '').casefold()
+                for old,new in (('午间','中午'),('小憩','休息'),('小睡','休息'),('关怀','关心'),('温存','关心'),('道安','问候'),('晚安','问候')): text=text.replace(old,new)
+                key=re.sub(r'[^\w]+','',text,flags=re.UNICODE)
+                group=(row['umo'],row['plan_date'])
+                duplicate=any(key and (key==prev or key in prev or prev in key or SequenceMatcher(None,key,prev).ratio()>=0.78) for prev in kept.get(group,[]))
+                if duplicate:
+                    db.execute("DELETE FROM opportunities WHERE opportunity_id=? AND status='PENDING'",(row['opportunity_id'],))
+                    db.execute("INSERT INTO audits(at,umo_hash,stage,status,reason,ref) VALUES(?,?,?,?,?,?)",(time.time(),hashlib.sha256(str(row['umo']).encode('utf-8')).hexdigest()[:12],'plan_cleanup','REMOVED','duplicate_pending_topic',row['opportunity_id']))
+                else:
+                    kept.setdefault(group,[]).append(key)
+
+    @staticmethod
+    def _add_columns(db, table, definitions):
+        present = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
+        for name, declaration in definitions.items():
+            if name not in present:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
+
+    @staticmethod
+    def new_id():
+        return uuid.uuid4().hex
+
+    @staticmethod
+    def safe_hash(umo):
+        return hashlib.sha256(str(umo).encode('utf-8')).hexdigest()[:12]
+
+    def ensure_contact(self, umo, frequency='均衡', timezone=None, display_name=None, in_whitelist=False):
+        with self.conn(True) as db:
+            db.execute('INSERT INTO contacts(umo,frequency,timezone,display_name,in_whitelist) VALUES(?,?,?,?,?) ON CONFLICT(umo) DO NOTHING',
+                       (umo, frequency, timezone, str(display_name or ''), int(bool(in_whitelist))))
+            if in_whitelist:
+                db.execute('UPDATE contacts SET in_whitelist=1 WHERE umo=?',(umo,))
+        return self.get_contact(umo)
+
+    def get_contact(self, umo):
+        with self.conn() as db:
+            row = db.execute('SELECT * FROM contacts WHERE umo=?', (umo,)).fetchone()
+            return dict(row) if row else None
+
+    def set_contact_options(self, umo, frequency=None, enabled=None, timezone=None, preference=None, display_name=None, in_whitelist=None):
+        aliases = {'low': '少聊', 'balanced': '均衡', 'high': '多聊', 'very_high': '超多聊'}
+        allowed = {'少聊', '均衡', '多聊', '超多聊'}
+        if frequency is not None:
+            frequency = aliases.get(str(frequency), str(frequency).split('（')[0].strip())
+            if frequency not in allowed:
+                raise ValueError('invalid_frequency')
+        if timezone:
+            try:
+                ZoneInfo(str(timezone))
+            except (ZoneInfoNotFoundError, ValueError):
+                raise ValueError('invalid_timezone') from None
+        self.ensure_contact(umo)
+        updates, values = [], []
+        for key, value in (('frequency', frequency), ('enabled', None if enabled is None else int(bool(enabled))),
+                           ('timezone', timezone), ('preference', preference), ('display_name', display_name), ('in_whitelist', None if in_whitelist is None else int(bool(in_whitelist)))):
+            if value is not None:
+                updates.append(f'{key}=?'); values.append(value)
+        if updates:
+            values.append(umo)
+            with self.conn(True) as db:
+                db.execute(f"UPDATE contacts SET {','.join(updates)} WHERE umo=?", values)
+        return self.get_contact(umo)
+
+    def list_contacts(self, enabled_only=False):
+        with self.conn() as db:
+            query="SELECT * FROM contacts WHERE in_whitelist=1 AND umo LIKE '%:FriendMessage:%'"
+            if enabled_only: query += ' AND enabled=1'
+            return [dict(r) for r in db.execute(query+' ORDER BY display_name,umo')]
+
+    def set_whitelisted(self, umo, enabled=True, display_name=None):
+        self.ensure_contact(umo)
+        with self.conn(True) as db:
+            db.execute('UPDATE contacts SET in_whitelist=?,display_name=COALESCE(?,display_name),enabled=CASE WHEN ?=1 THEN enabled ELSE 0 END WHERE umo=?',
+                       (int(bool(enabled)),display_name,int(bool(enabled)),umo))
+        return self.get_contact(umo)
+
+    def schedule_retry(self, umo, plan_date, next_retry, deadline, reason):
+        with self.conn(True) as db:
+            db.execute("""INSERT INTO plan_retries(umo,plan_date,attempts,next_retry,deadline,last_reason)
+                VALUES(?,?,1,?,?,?) ON CONFLICT(umo,plan_date) DO UPDATE SET
+                attempts=plan_retries.attempts+1,next_retry=excluded.next_retry,deadline=excluded.deadline,last_reason=excluded.last_reason""",
+                (umo,plan_date,next_retry,deadline,str(reason)[:100]))
+
+    def get_retry(self, umo, plan_date):
+        with self.conn() as db:
+            row=db.execute('SELECT * FROM plan_retries WHERE umo=? AND plan_date=?',(umo,plan_date)).fetchone()
+            return dict(row) if row else None
+
+    def clear_retry(self, umo, plan_date):
+        with self.conn(True) as db: db.execute('DELETE FROM plan_retries WHERE umo=? AND plan_date=?',(umo,plan_date))
+
+    def inbound(self, umo, stamp=None, user_id=None, bot_id=None, platform=None):
+        stamp = time.time() if stamp is None else float(stamp)
+        with self.conn(True) as db:
+            db.execute('''INSERT INTO contacts(umo,last_inbound,unanswered,user_id,bot_id,platform)
+                VALUES(?,?,0,?,?,?) ON CONFLICT(umo) DO UPDATE SET last_inbound=excluded.last_inbound,
+                unanswered=0, paused=0, generation=contacts.generation+1,
+                user_id=CASE WHEN excluded.user_id='' THEN contacts.user_id ELSE excluded.user_id END,
+                bot_id=CASE WHEN excluded.bot_id='' THEN contacts.bot_id ELSE excluded.bot_id END,
+                platform=CASE WHEN excluded.platform='' THEN contacts.platform ELSE excluded.platform END''',
+                (umo, stamp, str(user_id or ''), str(bot_id or ''), str(platform or '')))
+            # Only a currently-due/claimed evaluation is invalidated. Future daily opportunities remain scheduled.
+            db.execute("UPDATE opportunities SET status='CANCELLED',reason='user_interrupted',updated_at=? "
+                       "WHERE umo=? AND status IN ('PROCESSING','PENDING') AND planned_at<=? AND kind!='sent'",
+                       (stamp, umo, stamp))
+        self.audit(umo, 'inbound', 'RECEIVED', 'user_message')
+
+    def save_plan(self, umo, plan_date, items, summary='', now=None, expected_generation=None, expected_revision=None, return_details=False):
+        now = time.time() if now is None else float(now)
+        with self.conn(True) as db:
+            if expected_generation is not None:
+                contact = db.execute('SELECT generation FROM contacts WHERE umo=?', (umo,)).fetchone()
+                if not contact or int(contact['generation']) != int(expected_generation):
+                    return None
+            old = db.execute('SELECT revision FROM plans WHERE umo=? AND plan_date=?', (umo, plan_date)).fetchone()
+            actual_revision = int(old['revision']) if old else 0
+            if expected_revision is not None and actual_revision != int(expected_revision):
+                raise PlanRevisionConflict('plan_changed_after_preview')
+            total_before = db.execute('SELECT COUNT(*) AS n FROM opportunities WHERE umo=? AND plan_date=?', (umo, plan_date)).fetchone()['n']
+            replaceable = db.execute("SELECT COUNT(*) AS n FROM opportunities WHERE umo=? AND plan_date=? AND status='PENDING' AND planned_at>?", (umo, plan_date, now)).fetchone()['n']
+            revision = actual_revision + 1
+            db.execute('''INSERT INTO plans(umo,plan_date,revision,created_at,updated_at,status,summary)
+                VALUES(?,?,?,?,?,'ACTIVE',?) ON CONFLICT(umo,plan_date) DO UPDATE SET
+                revision=excluded.revision,updated_at=excluded.updated_at,status='ACTIVE',summary=excluded.summary''',
+                (umo, plan_date, revision, now, now, str(summary)[:500]))
+            # Delete only superseded, unsent opportunities. Delivery attempts and outcomes
+            # remain immutable and available for accounting/audit.
+            db.execute("DELETE FROM opportunities WHERE umo=? AND plan_date=? AND status='PENDING' AND planned_at>?",
+                       (umo, plan_date, now))
+            # Clean legacy duplicates from versions that represented revisions as rows.
+            db.execute("DELETE FROM opportunities WHERE umo=? AND plan_date=? AND status='CANCELLED' AND reason='plan_revised'",
+                       (umo, plan_date))
+            for item in items:
+                planned = item.get('planned_at')
+                if hasattr(planned, 'timestamp'):
+                    planned = planned.timestamp()
+                planned = float(planned or now)
+                expires = item.get('expires_at')
+                if expires is None:
+                    expires = planned + float(item.get('expires_minutes', 45)) * 60
+                elif hasattr(expires, 'timestamp'):
+                    expires = expires.timestamp()
+                db.execute('''INSERT INTO opportunities(opportunity_id,umo,plan_date,planned_at,expires_at,topic,
+                    rationale,draft,status,revision,created_at,updated_at,kind,source,generation,invalid_if)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (str(item.get('opportunity_id') or self.new_id()), umo, plan_date, planned, float(expires),
+                     str(item.get('topic') or '')[:300], str(item.get('rationale') or '')[:500],
+                     '', 'PENDING', revision, now, now, str(item.get('kind') or 'daily'),
+                     str(item.get('source') or 'daily_plan'), item.get('generation'), str(item.get('invalid_if') or '')[:200]))
+        return {'revision': revision, 'replaced_count': int(replaceable), 'preserved_count': int(total_before - replaceable)} if return_details else revision
+
+    def plan_revision(self, umo, plan_date):
+        with self.conn() as db:
+            row=db.execute('SELECT revision FROM plans WHERE umo=? AND plan_date=?',(umo,plan_date)).fetchone()
+            return int(row['revision']) if row else 0
+
+    def has_plan(self, umo, plan_date):
+        with self.conn() as db:
+            return db.execute('SELECT 1 FROM plans WHERE umo=? AND plan_date=?', (umo, plan_date)).fetchone() is not None
+
+    def list_plan(self, umo, plan_date):
+        with self.conn() as db:
+            return [dict(r) for r in db.execute('SELECT * FROM opportunities WHERE umo=? AND plan_date=? ORDER BY planned_at', (umo, plan_date))]
+
+    def due(self, now=None):
+        now = time.time() if now is None else float(now)
+        with self.conn() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM opportunities WHERE status='PENDING' AND planned_at<=? AND expires_at>? AND next_evaluation_at<=? ORDER BY planned_at", (now, now, now))]
+
+    def claim(self, opportunity_id, now=None):
+        now = time.time() if now is None else float(now)
+        with self.conn(True) as db:
+            cur = db.execute("UPDATE opportunities SET status='PROCESSING',updated_at=? WHERE opportunity_id=? AND status='PENDING' AND planned_at<=? AND expires_at>? AND next_evaluation_at<=?", (now, opportunity_id, now, now, now))
+            if not cur.rowcount:
+                return None
+            row = db.execute('SELECT * FROM opportunities WHERE opportunity_id=?', (opportunity_id,)).fetchone()
+            return dict(row)
+
+    def recover(self, now=None):
+        now = time.time() if now is None else float(now)
+        with self.conn(True) as db:
+            db.execute("UPDATE opportunities SET status='EXPIRED',reason='expired',updated_at=? WHERE status IN ('PENDING','PROCESSING') AND expires_at<=?", (now, now))
+            uncertain = [r['umo'] for r in db.execute("SELECT umo FROM opportunities WHERE status='SENDING'").fetchall()]
+            db.execute("UPDATE opportunities SET status='DELIVERY_UNKNOWN',reason='restart_during_send',updated_at=? WHERE status='SENDING'", (now,))
+            for umo in uncertain:
+                # Unknown delivery consumes quota/cooldown, but is not confirmed as received.
+                db.execute('UPDATE contacts SET last_sent=? WHERE umo=?', (now, umo))
+            db.execute("UPDATE opportunities SET status='SKIPPED_RULE',reason='restart_during_evaluation',draft='',updated_at=? WHERE status='PROCESSING'", (now,))
+
+    def evaluation_gate(self, opportunity_id, umo, max_count, min_interval, now=None, unanswered_limit=3, policy='pause'):
+        now = time.time() if now is None else float(now)
+        with self.conn() as db:
+            row=db.execute('SELECT plan_date,status,expires_at FROM opportunities WHERE opportunity_id=? AND umo=?',(opportunity_id,umo)).fetchone()
+            if not row or row['status']!='PROCESSING': return 'candidate_not_pending'
+            if row['expires_at']<=now: return 'expired'
+            contact=db.execute('SELECT * FROM contacts WHERE umo=?',(umo,)).fetchone()
+            if not contact: return 'contact_missing'
+            gate=pause_reason(dict(contact),{'active_minutes':0,'unanswered_policy':policy,'unanswered_limit':unanswered_limit,'min_interval_minutes':min_interval/60},now)
+            if gate: return gate
+            used=db.execute("SELECT COUNT(*) n FROM opportunities WHERE umo=? AND plan_date=? AND status IN ('SENDING','SENT_CONFIRMED','DELIVERY_UNKNOWN')",(umo,row['plan_date'])).fetchone()['n']
+            if used>=int(max_count): return 'daily_limit'
+            if contact['last_sent'] and now-contact['last_sent']<min_interval: return 'min_interval'
+            return ''
+
+    def retry_model_timeout(self, opportunity_id, now=None, max_attempts=3):
+        """Persist bounded retries for model evaluation only, never platform sends."""
+        now = time.time() if now is None else float(now)
+        delays = (30, 120)
+        with self.conn(True) as db:
+            row = db.execute("SELECT evaluation_attempts,status,reason,expires_at FROM opportunities WHERE opportunity_id=?", (opportunity_id,)).fetchone()
+            if not row or row['status'] != 'PROCESSING':
+                return {'retry': False, 'attempts': int(row['evaluation_attempts']) if row else 0, 'reason': str(row['reason'] or 'candidate_not_processing') if row else 'candidate_not_processing', 'status': str(row['status']) if row else ''}
+            attempts = int(row['evaluation_attempts']) + 1
+            if attempts >= int(max_attempts):
+                reason = f'model_timeout_attempts_{attempts}'
+                db.execute("UPDATE opportunities SET evaluation_attempts=?,status='SKIPPED_RULE',reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, reason, now, opportunity_id))
+                return {'retry': False, 'attempts': attempts, 'reason': reason}
+            next_at = now + delays[min(attempts - 1, len(delays) - 1)]
+            if next_at >= float(row['expires_at']):
+                db.execute("UPDATE opportunities SET evaluation_attempts=?,status='EXPIRED',reason='model_timeout_retry_expired',draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, now, opportunity_id))
+                return {'retry': False, 'attempts': attempts, 'reason': 'model_timeout_retry_expired'}
+            db.execute("UPDATE opportunities SET evaluation_attempts=?,next_evaluation_at=?,status='PENDING',reason='model_timeout_retry_scheduled',draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, next_at, now, opportunity_id))
+            return {'retry': True, 'attempts': attempts, 'next_retry_at': next_at, 'reason': 'model_timeout_retry_scheduled'}
+
+    def finish_as_rule_skip(self, opportunity_id, reason):
+        with self.conn(True) as db:
+            db.execute("UPDATE opportunities SET status='SKIPPED_RULE',reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status IN ('PENDING','PROCESSING')", (str(reason)[:100], time.time(), opportunity_id))
+
+    def reserve_delivery(self, opportunity_id, umo, day_start, day_end, max_count, min_interval, now=None, unanswered_limit=3, policy='pause'):
+        now = time.time() if now is None else float(now)
+        attempt = uuid.uuid4().hex
+        with self.conn(True) as db:
+            row = db.execute('SELECT * FROM opportunities WHERE opportunity_id=? AND umo=?', (opportunity_id, umo)).fetchone()
+            if not row or row['status'] not in ('PROCESSING','PENDING'):
+                return None, 'candidate_not_pending'
+            if row['expires_at'] <= now:
+                db.execute("UPDATE opportunities SET status='EXPIRED',reason='expired',updated_at=? WHERE opportunity_id=?", (now, opportunity_id)); return None, 'expired'
+            contact = db.execute('SELECT * FROM contacts WHERE umo=?', (umo,)).fetchone()
+            if not contact:
+                return None, 'contact_missing'
+            gate = pause_reason(dict(contact), {'active_minutes': 0, 'unanswered_policy': policy,
+                'unanswered_limit': unanswered_limit, 'min_interval_minutes': min_interval / 60}, now)
+            if gate:
+                return None, gate
+            used = db.execute(f"SELECT COUNT(*) n FROM opportunities WHERE umo=? AND plan_date=? AND status IN ('SENDING','SENT_CONFIRMED','DELIVERY_UNKNOWN')", (umo, row['plan_date'])).fetchone()['n']
+            if used >= int(max_count):
+                return None, 'daily_limit'
+            if contact['last_sent'] and now - contact['last_sent'] < min_interval:
+                return None, 'min_interval'
+            cur = db.execute("UPDATE opportunities SET status='SENDING',attempt_id=?,reserved_at=?,updated_at=?,draft='' WHERE opportunity_id=? AND status IN ('PROCESSING','PENDING')", (attempt, now, now, opportunity_id))
+            if not cur.rowcount:
+                return None, 'candidate_not_pending'
+            return attempt, ''
+
+    def finish(self, opportunity_id, status, reason='', delivery_ref=''):
+        with self.conn(True) as db:
+            row = db.execute('SELECT umo FROM opportunities WHERE opportunity_id=?', (opportunity_id,)).fetchone()
+            if not row:
+                return False
+            db.execute('UPDATE opportunities SET status=?,reason=?,delivery_ref=?,draft=\'\',updated_at=? WHERE opportunity_id=?',
+                       (status, str(reason)[:100], str(delivery_ref or '')[:200], time.time(), opportunity_id))
+            if status == 'SENT_CONFIRMED':
+                db.execute('UPDATE contacts SET last_sent=?,unanswered=unanswered+1 WHERE umo=?', (time.time(), row['umo']))
+            elif status == 'DELIVERY_UNKNOWN':
+                # Charge quota and cooldown, but never infer an unanswered message without confirmation.
+                db.execute('UPDATE contacts SET last_sent=? WHERE umo=?', (time.time(), row['umo']))
+            return True
+
+    def audit(self, umo, stage, status, reason, ref=''):
+        with self.conn(True) as db:
+            db.execute('INSERT INTO audits(at,umo_hash,stage,status,reason,ref) VALUES(?,?,?,?,?,?)',
+                       (time.time(), self.safe_hash(umo), str(stage)[:40], str(status)[:40], str(reason)[:120], str(ref)[:120]))
+
+    def daily_usage(self, umo, plan_date):
+        with self.conn() as db:
+            row = db.execute("SELECT COUNT(*) n FROM opportunities WHERE umo=? AND plan_date=? AND status IN ('SENDING','SENT_CONFIRMED','DELIVERY_UNKNOWN')", (umo, plan_date)).fetchone()
+            return int(row['n'])
+
+    def audits(self, limit=200):
+        with self.conn() as db:
+            return [dict(r) for r in db.execute('SELECT at,umo_hash,stage,status,reason,ref FROM audits ORDER BY id DESC LIMIT ?', (max(1,min(int(limit),1000)),))]

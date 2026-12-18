@@ -1,0 +1,205 @@
+import asyncio, logging, time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star, register
+from astrbot.api.web import json_response, request
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+from .core.storage import MissStorage
+from .core.service import CompanionService
+from .core.schedule import daily_limit, normalize_unanswered_policy
+logger=logging.getLogger('AstrBot.Miss')
+def flatten_config(value):
+    """Accept AstrBot's flat runtime config and nested section-shaped configs."""
+    if not isinstance(value,dict): return {}
+    out={}
+    def walk(node):
+        for key,item in node.items():
+            if key in {'type','description','items','default','options','_special'}:
+                continue
+            if isinstance(item,dict):
+                # Schema descriptors carry defaults/options; runtime sections carry values.
+                if item.get('type')=='object' and isinstance(item.get('items'),dict):
+                    walk(item['items'])
+                elif 'type' in item and ('default' in item or 'items' in item):
+                    if 'default' in item: out[key]=item['default']
+                else:
+                    walk(item)
+            else:
+                out[key]=item
+    walk(value); return out
+
+@register('astrbot_plugin_miss','AstrBot Community','我想您了（主动消息）','2.0.8')
+class MissStar(Star):
+    def __init__(self,context:Context,config:dict):
+        super().__init__(context); self.context=context; self.config=flatten_config(config or {})
+        self.storage=MissStorage(Path(get_astrbot_plugin_data_path())/'astrbot_plugin_miss'/'miss.db')
+        self.service=CompanionService(context,self.config,self.storage); self.task=None
+        routes=[
+            ('status',self.api_status,'GET'),('plan',self.api_plan,'GET'),
+            ('preview',self.api_preview,'POST'),('preview/apply',self.api_preview_apply,'POST'),('contact',self.api_contact,'POST'),
+            ('contacts',self.api_contacts,'GET'),('contacts/options',self.api_contact_options,'GET'),
+            ('contacts/add',self.api_contact_add,'POST'),('contacts/remove',self.api_contact_remove,'POST'),
+            ('audits',self.api_audits,'GET')]
+        for suffix,handler,method in routes:
+            context.register_web_api('/astrbot_plugin_miss/'+suffix,handler,[method],'我想您了主动消息管理')
+
+    async def initialize(self):
+        for umo in self.config.get('private_whitelist_umos') or []:
+            if isinstance(umo,str) and umo.split(':',2)[1:2]==['FriendMessage']:
+                self.storage.ensure_contact(umo,self.config.get('default_frequency','均衡（最多7次）'),in_whitelist=True)
+        self.storage.recover()
+        if self.config.get('enabled',True): self.task=asyncio.create_task(self.service.start())
+
+    async def terminate(self):
+        await self.service.stop()
+        if self.task: self.task.cancel()
+
+    @staticmethod
+    def _authorized():
+        return bool(request.username)
+
+    @staticmethod
+    def _private_umo(umo):
+        return isinstance(umo,str) and len(umo.split(':',2))==3 and umo.split(':',2)[1]=='FriendMessage'
+
+    async def _private_session_options(self):
+        mgr=getattr(self.context,'_conversation_manager',None) or getattr(self.context,'conversation_manager',None)
+        if not mgr or not hasattr(mgr,'get_filtered_conversations'): return []
+        found={}; page=1
+        while page<=50:
+            conversations,total=await mgr.get_filtered_conversations(page=page,page_size=100,include_history=False,message_types=['FriendMessage'],group_by_session=True)
+            for conv in conversations:
+                umo=str(getattr(conv,'user_id','') or '')
+                if not self._private_umo(umo): continue
+                title=str(getattr(conv,'title','') or '')
+                session=umo.rsplit(':',1)[-1]
+                found[umo]={'umo':umo,'title':title or '私聊','platform':umo.split(':',1)[0],'user_id':session,'masked_id':('…'+session[-4:] if len(session)>4 else session)}
+            if page*100>=int(total): break
+            page+=1
+        return sorted(found.values(),key=lambda row:(row['title'],row['platform'],row['umo']))
+
+    async def api_status(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        contacts=self.storage.list_contacts()
+        today=datetime.now(ZoneInfo(self.config.get('timezone','Asia/Shanghai'))).date().isoformat()
+        summaries=[]
+        for contact in contacts:
+            day=self.service.local_now(contact['umo']).date().isoformat()
+            rows=self.storage.list_plan(contact['umo'],day)
+            summaries.append((contact,rows,day))
+        return json_response({'enabled':bool(self.config.get('enabled',True)),'auto_send':bool(self.config.get('auto_send',True)),
+            'whitelist_count':len(contacts),'enabled_contacts':sum(bool(c['enabled']) for c in contacts),
+            'today_opportunities':sum(len(rows) for _,rows,_ in summaries),
+            'today_sent':sum(self.storage.daily_usage(c['umo'],day) for c,_,day in summaries),
+            'paused_contacts':sum(normalize_unanswered_policy(self.config.get('unanswered_policy','pause'))=='pause' and int(c.get('unanswered',0))>=int(self.config.get('unanswered_limit',3)) for c in contacts),
+            'contacts_waiting_retry':sum(bool(self.storage.get_retry(c['umo'],day)) for c,_,day in summaries),
+            'delivery_mode':'active' if self.config.get('auto_send',True) else 'preview_only',
+            'jev_enabled':bool(self.config.get('jev_enabled',True)),
+            'weather_city':self.config.get('weather_city','广州') or '广州',
+            'weather_status':next(iter(self.service.weather_reasons.values()),'等待天气请求'),
+            'memory_connection':({'state':'disabled','plugin':'','reason':'memory_disabled'} if not self.config.get('memory_enabled',False) else self.service.public_memory_connection())})
+
+    async def api_plan(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        umo=str(request.query.get('umo') or '')
+        if not self.service.allowed(umo): return json_response({'error':'not_whitelisted'},status_code=400)
+        now=self.service.local_now(umo); rows=self.storage.list_plan(umo,now.date().isoformat())
+        for row in rows: row.pop('draft',None); row['umo']=self.storage.safe_hash(umo)
+        contact=self.storage.get_contact(umo) or {}
+        public_contact={k:contact.get(k) for k in ('frequency','enabled','timezone','last_sent','unanswered','paused','last_jev','display_name')}
+        plan_date=now.date().isoformat(); retry=self.storage.get_retry(umo,plan_date)
+        mode=contact.get('frequency','均衡'); target_count=daily_limit(mode)
+        accounted_count=self.service._counted_opportunities(rows)
+        has_plan=self.storage.has_plan(umo,plan_date)
+        plan_state=('SAVED' if rows else 'SAVED_EMPTY') if has_plan else ('RETRY_DUE' if retry and retry['next_retry']<=time.time() else 'RETRY_WAIT' if retry else 'NOT_GENERATED')
+        public_contact['daily_sent']=self.storage.daily_usage(umo,plan_date)
+        public_contact['frequency']=contact.get('frequency','均衡')
+        pending_count=sum(1 for r in rows if r.get('status') in ('PENDING','PROCESSING') and r.get('planned_at',0)>time.time())
+        shortfall=max(0,target_count-accounted_count-pending_count)
+        public_retry={'next_retry_at':retry['next_retry'],'last_reason':retry['last_reason'],'attempts':retry['attempts']} if retry else None
+        return json_response({'date':plan_date,'umo':self.storage.safe_hash(umo),'opportunities':rows,'contact':public_contact,
+            'plan_state':plan_state,'retry':public_retry,'target_count':target_count,'accounted_count':accounted_count,'shortfall':shortfall,
+            'memory_degradation':self.service.memory_reasons.get(umo,'not_checked'),'weather_degradation':self.service.weather_reasons.get(umo,'not_checked')})
+
+    async def api_preview(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        data=await request.json(default={}); umo=str(data.get('umo') or '') if isinstance(data,dict) else ''
+        if not self.service.allowed(umo): return json_response({'error':'not_whitelisted'},status_code=400)
+        result=await self.service.preview(umo)
+        return json_response(result)
+
+    async def api_preview_apply(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        data=await request.json(default={}); umo=str(data.get('umo') or '') if isinstance(data,dict) else ''; token=str(data.get('preview_token') or '') if isinstance(data,dict) else ''
+        if not self.service.allowed(umo): return json_response({'error':'not_whitelisted'},status_code=400)
+        result=await self.service.apply_preview(umo,token)
+        return json_response(result)
+
+    async def api_contacts(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        rows=[]
+        for contact in self.storage.list_contacts():
+            umo=contact['umo']; identity=umo.rsplit(':',1)[-1]
+            rows.append({'umo':umo,'display_name':contact.get('display_name') or '',
+                'masked_id':'…'+identity[-4:] if len(identity)>4 else identity,
+                'platform':contact.get('platform') or umo.split(':',1)[0],
+                'enabled':bool(contact.get('enabled')),'frequency':contact.get('frequency','均衡')})
+        return json_response(rows)
+
+    async def api_contact_options(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        return json_response(await self._private_session_options())
+
+    async def api_contact_add(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        data=await request.json(default={}); data=data if isinstance(data,dict) else {}
+        umo=str(data.get('umo') or '')
+        if not self._private_umo(umo): return json_response({'error':'private_session_required'},status_code=400)
+        valid={row['umo']:row for row in await self._private_session_options()}
+        if umo not in valid: return json_response({'error':'private_session_not_found'},status_code=400)
+        frequency=data.get('frequency') or self.config.get('default_frequency','均衡（最多7次）')
+        try:
+            self.storage.ensure_contact(umo,frequency,in_whitelist=True)
+            name=str(data.get('display_name') or '').strip()[:40]
+            self.storage.set_contact_options(umo,frequency=frequency,display_name=name or valid[umo]['title'],enabled=True,in_whitelist=True)
+        except ValueError: return json_response({'error':'invalid_contact_options'},status_code=400)
+        return json_response({'ok':True})
+
+    async def api_contact(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        data=await request.json(default={}); data=data if isinstance(data,dict) else {}; umo=str(data.get('umo') or '')
+        contact=self.storage.get_contact(umo)
+        if not self._private_umo(umo) or not contact or not contact.get('in_whitelist'):
+            return json_response({'error':'not_whitelisted'},status_code=400)
+        try:
+            self.storage.set_contact_options(umo,frequency=data.get('frequency'),enabled=data.get('enabled'),timezone=data.get('timezone'),
+                preference=data.get('preference'),display_name=str(data.get('display_name') or '').strip()[:40])
+        except ValueError: return json_response({'error':'invalid_contact_options'},status_code=400)
+        saved=self.storage.get_contact(umo) or {}
+        return json_response({'ok':True,'contact':{'display_name':saved.get('display_name'),'frequency':saved.get('frequency'),'enabled':bool(saved.get('enabled'))}})
+
+    async def api_contact_remove(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        data=await request.json(default={}); umo=str((data or {}).get('umo') or '')
+        if not self._private_umo(umo): return json_response({'error':'private_session_required'},status_code=400)
+        self.storage.set_whitelisted(umo,False)
+        return json_response({'ok':True})
+
+    async def api_audits(self):
+        if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
+        return json_response(self.storage.audits())
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
+    async def on_private_message(self,event:AstrMessageEvent):
+        try: await self.service.inbound(event)
+        except Exception: logger.exception('private inbound processing failed')
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command('我想您了计划预览')
+    async def preview_command(self,event:AstrMessageEvent,target:str=''):
+        event.set_extra('miss_no_followup',True)
+        if not event.is_admin() or not event.is_private_chat() or not self.service.allowed(target):
+            yield event.plain_result('请在私聊中以管理员身份指定已加入白名单的目标 UMO。'); return
+        result=await self.service.preview(target)
+        yield event.plain_result(f"计划预览：{result['status']} / {result['reason']} / {len(result.get('items',[]))} 个机会（未发送）")

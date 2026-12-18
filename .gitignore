@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+data/cmd_config.json
+TEST_REPORT.md
+*.zip
+*.zip.sha256
+data/t2i_templates/

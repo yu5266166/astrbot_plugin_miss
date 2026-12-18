@@ -1,0 +1,154 @@
+{
+  "settings": {
+    "type": "object",
+    "description": "私聊日常陪伴设置",
+    "items": {
+      "运行与联系人": {
+        "type": "object",
+        "description": "只管理私聊联系人；添加后可为每位联系人设置专属称呼。",
+        "items": {
+          "enabled": {
+            "type": "bool",
+            "default": true,
+            "description": "启用插件计划与白名单私聊监听"
+          },
+          "auto_send": {
+            "type": "bool",
+            "default": true,
+            "description": "主动消息开关（需在Web页面添加联系人）"
+          },
+          "timezone": {
+            "type": "string",
+            "default": "Asia/Shanghai",
+            "description": "默认时区；联系人可在管理页单独设置"
+          },
+          "daily_plan_time": {
+            "type": "string",
+            "default": "07:30",
+            "description": "每日计划生成时间；离线错过后上线补建当天剩余行程"
+          }
+        }
+      },
+      "每日节奏": {
+        "type": "object",
+        "description": "联系频率与未回复保护",
+        "items": {
+          "default_frequency": {
+            "type": "string",
+            "default": "均衡（最多7次）",
+            "description": "新联系人默认每日上限",
+            "options": [
+              "少聊（最多4次）",
+              "均衡（最多7次）",
+              "多聊（最多12次）",
+              "超多聊（最多30次）"
+            ]
+          },
+          "quiet_period": {
+            "type": "string",
+            "default": "22:00-07:30",
+            "description": "免打扰时段，跨午夜有效"
+          },
+          "min_interval_minutes": {
+            "type": "int",
+            "default": 20,
+            "description": "最短主动间隔（分钟）"
+          },
+          "unanswered_limit": {
+            "type": "int",
+            "default": 3,
+            "description": "连续未回复达到该次数后暂停；只统计已确认送达的主动消息"
+          },
+          "unanswered_policy": {
+            "type": "string",
+            "default": "达到次数后暂停，直到对方发言",
+            "description": "暂停含义：达到次数后停止主动消息，直到对方再次发言",
+            "options": [
+              "达到次数后暂停，直到对方发言",
+              "逐步降低联系频率",
+              "不因未回复暂停"
+            ]
+          }
+        }
+      },
+      "计划调整 JEV": {
+        "type": "object",
+        "description": "对话安静后判断是否需要调整当天剩余计划",
+        "items": {
+          "jev_enabled": {
+            "type": "bool",
+            "default": true,
+            "description": "启用 JEV 计划行程调整判断"
+          },
+          "jev_api_url": {
+            "type": "string",
+            "default": "",
+            "description": "JEV SystemOne HTTPS 地址"
+          },
+          "jev_api_key": {
+            "type": "string",
+            "default": "",
+            "description": "JEV API Key（不会显示在 WEB 页面）"
+          },
+          "jev_model": {
+            "type": "string",
+            "default": "jev-latest",
+            "description": "JEV 模型名称"
+          },
+          "jev_threshold": {
+            "type": "float",
+            "default": 0.35,
+            "description": "JEV 计划调整阈值"
+          },
+          "jev_timeout_seconds": {
+            "type": "int",
+            "default": 2,
+            "description": "JEV 超时时间（秒）"
+          },
+          "jev_min_interval_seconds": {
+            "type": "int",
+            "default": 2,
+            "description": "同一联系人 JEV 判断最短间隔（秒）"
+          }
+        }
+      },
+      "记忆与天气": {
+        "type": "object",
+        "description": "记忆插件不可用时会自动忽略，不影响行程计划",
+        "items": {
+          "memory_enabled": {
+            "type": "bool",
+            "default": false,
+            "description": "记忆插件开关（默认：我会牢牢记得你）"
+          },
+          "memory_count": {
+            "type": "int",
+            "default": 6,
+            "description": "记忆召回数量"
+          },
+          "memory_timeout_seconds": {
+            "type": "int",
+            "default": 5,
+            "description": "记忆召回预算（秒）"
+          },
+          "weather_city": {
+            "type": "string",
+            "default": "广州",
+            "description": "天气城市；来源为 Open-Meteo 地理编码与天气预报服务"
+          },
+          "livingmemory_grants": {
+            "type": "string",
+            "default": "",
+            "secret": true,
+            "description": "LivingMemory记忆授权（可选：诊断-API配置授权，留空时使用《我会牢牢记得你》）。"
+          },
+          "memory_max_chars": {
+            "type": "int",
+            "default": 1800,
+            "description": "单次记忆上下文最大字数"
+          }
+        }
+      }
+    }
+  }
+}
