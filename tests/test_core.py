@@ -33,47 +33,110 @@ class CoreTest(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    store=MissStorage(Path(d)/'t.db'); store.ensure_contact('test:FriendMessage:1')
    svc=CompanionService(Ctx(),{'private_whitelist_umos':['test:FriendMessage:1'],'main_brain_provider_id':'mock','default_frequency':'balanced'},store)
-   result=asyncio.run(svc.preview('test:FriendMessage:1'))
+   local=datetime.now(ZoneInfo('Asia/Shanghai')).replace(hour=12,minute=0,second=0,microsecond=0)
+   svc.local_now=lambda _umo:local
+   with patch.object(service_module.time,'time',return_value=local.timestamp()):
+    result=asyncio.run(svc.preview('test:FriendMessage:1'))
    self.assertEqual(result['status'],'PREVIEW'); self.assertEqual(len(result['items']),1)
    self.assertEqual(store.list_plan('test:FriendMessage:1',svc.local_now('test:FriendMessage:1').date().isoformat()),[])
  def test_user_message_preserves_future_plan_and_claim_is_atomic(self):
   with tempfile.TemporaryDirectory() as d:
-   s=MissStorage(Path(d)/'t.db'); s.ensure_contact('u'); s.save_plan('u','2026-12-16',[{'planned_at':100,'expires_at':200}],now=1)
+   s=MissStorage(Path(d)/'t.db'); s.ensure_contact('u',in_whitelist=True); s.save_plan('u','2026-12-16',[{'planned_at':100,'expires_at':200}],now=1)
    row=s.list_plan('u','2026-12-16')[0]
    s.inbound('u',50)
    self.assertEqual(s.list_plan('u','2026-12-16')[0]['status'],'PENDING')
    self.assertIsNone(s.claim(row['opportunity_id'],now=60))
  def test_delivery_gate_enforces_limit_once(self):
   with tempfile.TemporaryDirectory() as d:
-   s=MissStorage(Path(d)/'t.db'); s.ensure_contact('u'); s.save_plan('u','2026-12-16',[{'planned_at':100,'expires_at':200}],now=1)
-   row=s.list_plan('u','2026-12-16')[0]
-   first,reason=s.reserve_delivery(row['opportunity_id'],'u',0,300,1,0,100)
-   second,reason2=s.reserve_delivery(row['opportunity_id'],'u',0,300,1,0,100)
+   s=MissStorage(Path(d)/'t.db'); s.ensure_contact('x:FriendMessage:u',in_whitelist=True); s.save_plan('x:FriendMessage:u','2026-12-16',[{'planned_at':100,'expires_at':200}],now=1)
+   row=s.list_plan('x:FriendMessage:u','2026-12-16')[0]; s.claim(row['opportunity_id'],now=100)
+   first,reason=s.reserve_delivery(row['opportunity_id'],'x:FriendMessage:u',0,300,1,0,100)
+   second,reason2=s.reserve_delivery(row['opportunity_id'],'x:FriendMessage:u',0,300,1,0,100)
    self.assertIsNotNone(first); self.assertIsNone(second); self.assertEqual(reason2,'candidate_not_pending')
  def test_jev_high_score_revises_plan_once(self):
+  fixed_now=datetime.now(ZoneInfo('Asia/Shanghai')).replace(hour=12,minute=0,second=0,microsecond=0)
   class Ctx:
    def __init__(self): self.calls=0
    async def llm_generate(self, **kwargs):
     self.calls+=1
-    from datetime import datetime, timedelta
-    when=(datetime.now(ZoneInfo('Asia/Shanghai'))+timedelta(hours=3)).isoformat()
+    from datetime import timedelta
+    when=(fixed_now+timedelta(hours=3)).isoformat()
     return type('R',(),{'completion_text':json.dumps({'summary':'调整后','opportunities':[{'planned_at':when,'expires_minutes':40,'topic':'更新的话题','rationale':'新消息提供依据','draft':'想听你说说后续。'}]},ensure_ascii=False)})()
   class Judge:
    calls=0
    async def judge(self,*args): self.calls+=1; return .8
   with tempfile.TemporaryDirectory() as d:
-   umo='test:FriendMessage:2'; store=MissStorage(Path(d)/'t.db'); store.ensure_contact(umo); store.inbound(umo,time.time()-90,'2','bot','test')
-   now=datetime.now(ZoneInfo('Asia/Shanghai'))
-   store.save_plan(umo,now.date().isoformat(),[{'planned_at':time.time()+3600,'expires_at':time.time()+5400,'topic':'old'}],now=time.time()-100)
+   umo='test:FriendMessage:2'; store=MissStorage(Path(d)/'t.db'); store.ensure_contact(umo); store.inbound(umo,fixed_now.timestamp()-90,'2','bot','test')
+   now=fixed_now
+   store.save_plan(umo,now.date().isoformat(),[{'planned_at':now.timestamp()+3600,'expires_at':now.timestamp()+5400,'topic':'old'}],now=now.timestamp()-100)
    ctx=Ctx(); svc=CompanionService(ctx,{'private_whitelist_umos':[umo],'main_brain_provider_id':'mock','jev_enabled':True,'jev_threshold':.3,'jev_min_interval_minutes':0},store); judge=Judge(); svc.jev=judge
+   svc.local_now=lambda _umo:fixed_now
    with patch.object(service_module,'build_opportunities',side_effect=lambda day,zone,windows,count,quiet,gap,after:[datetime.fromtimestamp(after+3600+i*1800,zone) for i in range(count)]):
-    asyncio.run(svc._evaluate_after_quiet(umo,1,'bot'))
+    with patch.object(service_module.time,'time',return_value=fixed_now.timestamp()):
+     asyncio.run(svc._evaluate_after_quiet(umo,1,'bot'))
    self.assertEqual(judge.calls,1)
    rows=store.list_plan(umo,now.date().isoformat())
    self.assertEqual(len(rows),1)
    self.assertEqual(sum(x['topic']=='更新的话题' for x in rows),1)
    self.assertEqual(ctx.calls,2)
-   self.assertTrue(any(a['stage']=='adjustment' and 'underfilled' in a['reason'] for a in store.audits()))
+   self.assertTrue(any(a['stage']=='adjustment' and a['reason']=='plan_revised' and 'underfilled' in a['ref'] for a in store.audits()))
+ def test_jev_threshold_and_adjustment_outcomes_are_distinct(self):
+  class Judge:
+   async def judge(self,*args): return .2
+  with tempfile.TemporaryDirectory() as d:
+   umo='qq:FriendMessage:jev-low'; store=MissStorage(Path(d)/'jev-low.db')
+   store.ensure_contact(umo,in_whitelist=True); store.inbound(umo,time.time()-60,'u','b','qq')
+   svc=CompanionService(object(),{'enabled':True,'private_whitelist_umos':[umo],'jev_enabled':True,'jev_threshold':.35,'jev_min_interval_seconds':0},store)
+   svc.jev=Judge()
+   async def history(*args): return [{'role':'user','content':'hello'}]
+   svc.history=history
+   asyncio.run(svc._evaluate_after_quiet(umo,1,'b'))
+   rows=store.audits(10,umo)
+   self.assertTrue(any(r['stage']=='jev' and r['status']=='SCORED' and r['ref']=='threshold_not_met' for r in rows))
+   self.assertTrue(any(r['stage']=='adjustment' and r['reason']=='jev_below_threshold' for r in rows))
+   self.assertFalse(any(r['stage']=='adjustment' and r['status']=='FAILED' for r in rows))
+
+ def test_scheduler_limits_parallel_contacts_and_isolates_one_failure(self):
+  async def run():
+   with tempfile.TemporaryDirectory() as d:
+    store=MissStorage(Path(d)/'scheduler.db')
+    contacts=[f'qq:FriendMessage:{i}' for i in range(5)]
+    for umo in contacts: store.ensure_contact(umo,in_whitelist=True)
+    service=CompanionService(object(),{'scheduler_concurrency':2},store)
+    active=0; peak=0; completed=[]
+    async def fake_plan(umo,**kwargs):
+     nonlocal active,peak
+     async with service.work_slot(umo):
+      active+=1; peak=max(peak,active)
+      try:
+       await asyncio.sleep(.02)
+       if umo.endswith(':0'): raise RuntimeError('isolated')
+       completed.append(umo)
+      finally: active-=1
+    service.ensure_daily_plan=fake_plan
+    service.dispatch()
+    await asyncio.gather(*list(service._active_tasks),return_exceptions=True)
+    self.assertLessEqual(peak,2); self.assertGreater(peak,1)
+    self.assertEqual(len(completed),4)
+    self.assertFalse(service._active_tasks)
+  asyncio.run(run())
+
+ def test_model_diagnostics_are_isolated_by_contact_and_task(self):
+  class Ctx:
+   async def get_current_chat_provider_id(self,umo): return 'provider-'+umo.rsplit(':',1)[-1]
+   async def llm_generate(self,chat_provider_id,**kwargs):
+    await asyncio.sleep(.01)
+    return type('Result',(),{'completion_text':chat_provider_id})()
+  async def run():
+   with tempfile.TemporaryDirectory() as d:
+    svc=CompanionService(Ctx(),{},MissStorage(Path(d)/'diag.db'))
+    await asyncio.gather(svc.call_model('x','qq:FriendMessage:a','plan'),svc.call_model('x','qq:FriendMessage:b','adjustment'))
+    a=svc.public_model_diagnostics('qq:FriendMessage:a','plan')
+    b=svc.public_model_diagnostics('qq:FriendMessage:b','adjustment')
+    self.assertEqual((a['response_chars'],a['purpose']),(10,'plan'))
+    self.assertEqual((b['response_chars'],b['purpose']),(10,'adjustment'))
+  asyncio.run(run())
+
  def test_unknown_delivery_no_retry_and_no_history(self):
   import astrbot_plugin_miss.core.service as module
   class Ctx:
@@ -93,8 +156,8 @@ class CoreTest(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    s=MissStorage(Path(d)/'t.db'); s.save_plan('umo','2026-12-16',[{'planned_at':1,'expires_at':20}],now=0)
    row=s.list_plan('umo','2026-12-16')[0]; self.assertEqual(s.claim(row['opportunity_id'],now=2) is not None,True)
-   s.recover(now=3); self.assertEqual(s.list_plan('umo','2026-12-16')[0]['status'],'SKIPPED_RULE')
-   s3=MissStorage(Path(d)/'sending.db'); s3.ensure_contact('u'); s3.save_plan('u','2026-12-16',[{'planned_at':1,'expires_at':20}],now=0)
+   s.recover(now=3); self.assertEqual(s.list_plan('umo','2026-12-16')[0]['status'],'MODEL_ERROR')
+   s3=MissStorage(Path(d)/'sending.db'); s3.ensure_contact('u',in_whitelist=True); s3.save_plan('u','2026-12-16',[{'planned_at':1,'expires_at':20}],now=0)
    r=s3.list_plan('u','2026-12-16')[0]; s3.claim(r['opportunity_id'],now=2); s3.reserve_delivery(r['opportunity_id'],'u',0,30,1,0,2)
    s3.recover(now=3); self.assertEqual(s3.list_plan('u','2026-12-16')[0]['status'],'DELIVERY_UNKNOWN')
    s2=MissStorage(Path(d)/'x.db'); s2.save_plan('u','2026-12-16',[{'planned_at':1,'expires_at':2}],now=0); s2.recover(now=3)
@@ -151,7 +214,7 @@ class CoreTest(unittest.TestCase):
    s.claim(oid,now=180); third=s.retry_model_timeout(oid,now=190)
    self.assertFalse(third['retry']); self.assertEqual(third['attempts'],3)
    final=s.list_plan('u','2026-12-17')[0]
-   self.assertEqual((final['status'],final['reason']),('SKIPPED_RULE','model_timeout_attempts_3'))
+   self.assertEqual((final['status'],final['reason']),('MODEL_ERROR','model_timeout_attempts_3'))
  def test_model_timeout_retry_cancelled_by_inbound(self):
   with tempfile.TemporaryDirectory() as d:
    s=MissStorage(Path(d)/'retry.db'); s.save_plan('u','2026-12-17',[{'planned_at':10,'expires_at':1000}],now=1)
@@ -201,28 +264,65 @@ class CoreTest(unittest.TestCase):
   self.assertEqual(recall.kwargs['origin'],'qq:FriendMessage:1')
   bridge._recall_memory_companion.assert_not_awaited()
 
+ def test_livingmemory_raw_grant_and_empty_read_are_connected(self):
+  from unittest.mock import AsyncMock
+  from astrbot_plugin_miss.core.memory import MemoryCompanionBridge
+  class Recall:
+   async def recent(self, **kwargs): self.kwargs=kwargs; return []
+  recall=Recall()
+  class Registry:
+   async def require(self,*args,**kwargs): return recall
+  bridge=MemoryCompanionBridge(type('Ctx',(),{'service':Registry()})(),{
+   'memory_enabled':True,'livingmemory_grants':'single-admin-grant'})
+  bridge._recall_memory_companion=AsyncMock(return_value=('fallback','memory_ok'))
+  result=asyncio.run(bridge.recall('qq:FriendMessage:1',{},'query'))
+  self.assertEqual(result,('','livingmemory_ok'))
+  self.assertEqual(recall.kwargs['grant'],'single-admin-grant')
+  bridge._recall_memory_companion.assert_not_awaited()
+
  def test_memory_connection_reports_only_actual_recall_outcome(self):
   with tempfile.TemporaryDirectory() as d:
    service=CompanionService(object(),{'memory_enabled':True},MissStorage(Path(d)/'memory-state.db'))
-   self.assertEqual(service.public_memory_connection(),{'state':'not_checked','plugin':'','reason':'not_checked'})
+   self.assertEqual(service.public_memory_connection(),{'state':'not_checked','plugin':'','reason':'not_checked','checked_at':0})
    async def recall_disabled(*args): return '', 'memory_disabled'
    service.memory.recall=recall_disabled
    asyncio.run(service.recall_memory('u',{},'q'))
-   self.assertEqual(service.public_memory_connection(),{'state':'disabled','plugin':'','reason':'memory_disabled'})
+   self.assertEqual(service.public_memory_connection('u')['state'],'disabled')
    async def recall_living(*args): return '', 'livingmemory_ok'
    service.memory.recall=recall_living
    asyncio.run(service.recall_memory('u',{},'q'))
-   self.assertEqual(service.public_memory_connection(),{'state':'connected','plugin':'LivingMemory','reason':'livingmemory_ok'})
+   self.assertEqual(service.public_memory_connection('u'),{'state':'connected','plugin':'LivingMemory','reason':'livingmemory_ok','checked_at':unittest.mock.ANY})
    async def recall_companion(*args): return 'summary', 'memorycompanion_fallback'
    service.memory.recall=recall_companion
    asyncio.run(service.recall_memory('u',{},'q'))
-   self.assertEqual(service.public_memory_connection(),{'state':'connected','plugin':'我会牢牢记得你','reason':'memorycompanion_fallback'})
+   self.assertEqual(service.public_memory_connection('u'),{'state':'fallback','plugin':'我会牢牢记得你','reason':'memorycompanion_fallback','checked_at':unittest.mock.ANY})
    async def recall_failed(*args): return '', 'memory_plugin_unavailable'
    service.memory.recall=recall_failed
    asyncio.run(service.recall_memory('u',{},'q'))
-   failed_state=service.public_memory_connection()
-   self.assertEqual(failed_state,{'state':'disconnected','plugin':'','reason':'memory_plugin_unavailable'})
+   failed_state=service.public_memory_connection('u')
+   self.assertEqual(failed_state,{'state':'disconnected','plugin':'','reason':'memory_plugin_unavailable','checked_at':unittest.mock.ANY})
    self.assertNotIn('grant',json.dumps(failed_state))
+
+ def test_memory_state_is_isolated_per_contact(self):
+  with tempfile.TemporaryDirectory() as d:
+   store=MissStorage(Path(d)/'memory-isolation.db')
+   a='qq:FriendMessage:a'; b='qq:FriendMessage:b'
+   store.set_memory_state(a,'connected','LivingMemory','livingmemory_ok',123)
+   store.ensure_contact(b,in_whitelist=True)
+   self.assertEqual(store.get_memory_state(a)['plugin'],'LivingMemory')
+   self.assertEqual(store.get_memory_state(b)['state'],'not_checked')
+
+ def test_confirmed_delivery_finish_is_idempotent_and_only_sending(self):
+  with tempfile.TemporaryDirectory() as d:
+   store=MissStorage(Path(d)/'finish-idempotent.db'); umo='qq:FriendMessage:once'
+   store.ensure_contact(umo,in_whitelist=True); stamp=time.time()
+   store.save_plan(umo,'2026-12-19',[{'planned_at':stamp-1,'expires_at':stamp+1000}],now=stamp-2)
+   row=store.list_plan(umo,'2026-12-19')[0]; store.claim(row['opportunity_id'],now=stamp)
+   attempt,reason=store.reserve_delivery(row['opportunity_id'],umo,0,9999999999,10,0,now=stamp)
+   self.assertIsNotNone(attempt,reason)
+   self.assertTrue(store.finish(row['opportunity_id'],'SENT_CONFIRMED','receipt','m-1'))
+   self.assertFalse(store.finish(row['opportunity_id'],'SENT_CONFIRMED','receipt','m-1'))
+   self.assertEqual(store.get_contact(umo)['unanswered'],1)
 
  def test_livingmemory_is_not_called_without_contact_grant(self):
   from unittest.mock import AsyncMock
@@ -245,7 +345,7 @@ class CoreTest(unittest.TestCase):
    'memory_enabled':True,'livingmemory_grants':'{"qq:FriendMessage:1":"grant"}'})
   bridge._recall_memory_companion=AsyncMock(return_value=('近期记忆摘要','memory_ok'))
   result=asyncio.run(bridge.recall('qq:FriendMessage:1',{},'query'))
-  self.assertEqual(result,('近期记忆摘要','memorycompanion_fallback'))
+  self.assertEqual(result,('近期记忆摘要','livingmemory_unavailable;memorycompanion_fallback'))
   bridge._recall_memory_companion.assert_awaited_once()
 
  def test_stale_generation_cannot_overwrite_after_user_message(self):
@@ -256,17 +356,30 @@ class CoreTest(unittest.TestCase):
    self.assertIsNone(result)
    self.assertFalse(s.has_plan('u','2026-12-16'))
 
+ def test_plan_retry_status_exhausts_at_local_deadline(self):
+  with tempfile.TemporaryDirectory() as d:
+   store=MissStorage(Path(d)/'retry-state.db'); umo='qq:FriendMessage:retry'; store.ensure_contact(umo,in_whitelist=True)
+   zone=ZoneInfo('Asia/Shanghai'); day=date(2026,12,19)
+   deadline=datetime(2026,12,19,22,0,tzinfo=zone).timestamp()
+   store.schedule_retry(umo,day.isoformat(),deadline,deadline,'model_timeout')
+   before=datetime(2026,12,19,21,59,tzinfo=zone)
+   after=datetime(2026,12,19,22,0,tzinfo=zone)
+   self.assertEqual(store.plan_state(umo,before,[],store.get_retry(umo,day.isoformat())),'RETRY_WAIT')
+   self.assertEqual(store.plan_state(umo,after,[],store.get_retry(umo,day.isoformat())),'RETRY_EXHAUSTED')
+
  def test_persistent_plan_retry_backoff(self):
   with tempfile.TemporaryDirectory() as d:
    s=MissStorage(Path(d)/'retry.db'); s.ensure_contact('u',in_whitelist=True)
    svc=CompanionService(object(),{},s)
-   local=svc.local_now('u'); day=local.date().isoformat(); deadline=datetime.combine(local.date(),datetime.strptime('22:00','%H:%M').time(),local.tzinfo).timestamp()
+   local=svc.local_now('u').replace(hour=12,minute=0,second=0,microsecond=0); svc.local_now=lambda _umo:local
+   day=local.date().isoformat(); deadline=datetime.combine(local.date(),datetime.strptime('22:00','%H:%M').time(),local.tzinfo).timestamp()
    expected=[300,900,1800,1800]
-   for delay in expected:
-    before=time.time(); svc._schedule_plan_retry('u',day,'model_error'); row=s.get_retry('u',day)
-    self.assertGreaterEqual(row['next_retry']-before,delay-2)
-    self.assertLessEqual(row['next_retry']-before,delay+2)
-    self.assertEqual(row['deadline'],deadline)
+   with patch.object(service_module.time,'time',return_value=local.timestamp()):
+    for delay in expected:
+     before=time.time(); svc._schedule_plan_retry('u',day,'model_error'); row=s.get_retry('u',day)
+     self.assertGreaterEqual(row['next_retry']-before,delay-2)
+     self.assertLessEqual(row['next_retry']-before,delay+2)
+     self.assertEqual(row['deadline'],deadline)
    s2=MissStorage(Path(d)/'retry.db'); self.assertEqual(s2.get_retry('u',day)['attempts'],4)
  def test_missed_plan_recovery_respects_window_and_persisted_retry(self):
   with tempfile.TemporaryDirectory() as d:
@@ -274,7 +387,7 @@ class CoreTest(unittest.TestCase):
    svc=CompanionService(object(),{'private_whitelist_umos':[umo]},store)
    zone=ZoneInfo('Asia/Shanghai'); late=datetime(2026,12,16,12,0,tzinfo=zone)
    calls=[]
-   async def fake_generate(target): calls.append(target); return {'status':'SAVED'}
+   async def fake_generate(target,**kwargs): calls.append(target); return {'status':'SAVED'}
    svc.generate_plan=fake_generate
    asyncio.run(svc.ensure_daily_plan(umo,now=late.timestamp(),local=late))
    self.assertEqual(calls,[umo])
@@ -294,7 +407,7 @@ class CoreTest(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    umo='qq:FriendMessage:early'; store=MissStorage(Path(d)/'early.db'); store.ensure_contact(umo,in_whitelist=True)
    svc=CompanionService(object(),{'private_whitelist_umos':[umo]},store); calls=[]
-   async def fake_generate(target): calls.append(target)
+   async def fake_generate(target,**kwargs): calls.append(target)
    svc.generate_plan=fake_generate
    early=datetime(2026,12,16,7,29,tzinfo=ZoneInfo('Asia/Shanghai'))
    asyncio.run(svc.ensure_daily_plan(umo,now=early.timestamp(),local=early))
@@ -357,9 +470,11 @@ class CoreTest(unittest.TestCase):
    async def recall(*args): return '','memory_disabled'
    svc.history=history; svc.memory.recall=recall
    from datetime import timedelta
-   slot=datetime.now(ZoneInfo('Asia/Shanghai'))+timedelta(minutes=5)
+   fixed_now=datetime.now(ZoneInfo('Asia/Shanghai')).replace(hour=12,minute=0,second=0,microsecond=0)
+   slot=fixed_now+timedelta(minutes=5); svc.local_now=lambda _umo:fixed_now
    with patch.object(service_module,'build_opportunities',return_value=[slot]):
-    result=asyncio.run(svc.preview(umo))
+    with patch.object(service_module.time,'time',return_value=fixed_now.timestamp()):
+     result=asyncio.run(svc.preview(umo))
    self.assertEqual(result['status'],'PREVIEW'); self.assertEqual(len(result['items']),1)
    self.assertEqual(result['model_diagnostics']['parse_outcome'],'repaired')
    self.assertTrue(result['model_diagnostics']['repair_attempted'])
@@ -472,7 +587,7 @@ class CoreTest(unittest.TestCase):
    service.history=empty_history; service.memory.recall=no_memory; service.weather.get=no_weather
    def slots(day,zone,windows,count,quiet,gap,after): return [datetime.fromtimestamp(now+3600+i*1800,zone) for i in range(3)]
    calls=[]
-   async def model(prompt,_umo=None):
+   async def model(prompt,_umo=None,**kwargs):
     calls.append(prompt); payload=json.loads(prompt)
     if 'missing_slots' in payload:
      rows=[{'index':slot['index'],'topic':'same topic','rationale':'duplicate','expires_minutes':45} for slot in payload['missing_slots']]
@@ -498,6 +613,8 @@ class CoreTest(unittest.TestCase):
     def local_now(self,target): return local
     def _counted_opportunities(self,rows): return CompanionService._counted_opportunities(rows)
     memory_reasons={}; weather_reasons={}
+    def public_memory_connection(self,target): return {'state':'not_checked','plugin':'','reason':'not_checked','checked_at':0}
+    def public_model_diagnostics(self,*args): return {}
     async def call_model(self,*args): calls.append(args)
    star=main_module.MissStar.__new__(main_module.MissStar); star.service=Service(); star.storage=store; star.config={}
    request=SimpleNamespace(username='admin',query={'umo':umo})
@@ -539,7 +656,7 @@ class CoreTest(unittest.TestCase):
     service.history=empty_history; service.memory.recall=no_memory; service.weather.get=no_weather
     def slots(day,zone,windows,count,quiet,gap,after):
      return [datetime.fromtimestamp(now+3600+i*120,zone) for i in range(count)]
-    async def model(prompt,_umo=None):
+    async def model(prompt,_umo=None,**kwargs):
      payload=json.loads(prompt)
      if 'missing_slots' in payload:
       rows=[{'index':slot['index'],'topic':f"补足-{__import__('uuid').uuid4().hex}",'rationale':f"补足角色场景{slot['index']}",'expires_minutes':45,'draft':''} for slot in payload['missing_slots']]
@@ -589,22 +706,28 @@ class CoreTest(unittest.TestCase):
   self.assertEqual(build_opportunities(day,zone,['07:30-11:00'],0),[])
  def test_unanswered_only_confirmed_delivery_counts_and_pause_at_three(self):
   with tempfile.TemporaryDirectory() as d:
-   store=MissStorage(Path(d)/'unanswered.db'); umo='qq:FriendMessage:confirmed'; store.ensure_contact(umo)
-   day='2026-12-17'
-   store.save_plan(umo,day,[{'planned_at':1,'expires_at':9999999999,'topic':'unknown'}],now=0)
-   row=store.list_plan(umo,day)[0]; store.finish(row['opportunity_id'],'DELIVERY_UNKNOWN','no_receipt')
+   store=MissStorage(Path(d)/'unanswered.db'); umo='qq:FriendMessage:confirmed'; store.ensure_contact(umo,in_whitelist=True)
+   day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat(); base=time.time()
+   store.save_plan(umo,day,[{'planned_at':base-10,'expires_at':base+999999,'topic':'unknown'}],now=base-20)
+   row=store.list_plan(umo,day)[0]; store.claim(row['opportunity_id'],now=base-9)
+   attempt,reason=store.reserve_delivery(row['opportunity_id'],umo,0,9999999999,10,0,now=base-9)
+   self.assertIsNotNone(attempt,reason); self.assertTrue(store.finish(row['opportunity_id'],'DELIVERY_UNKNOWN','no_receipt'))
    self.assertEqual(store.get_contact(umo)['unanswered'],0)
    self.assertGreater(store.get_contact(umo)['last_sent'],0)
    for n in range(3):
-    store.save_plan(umo,day,[{'planned_at':2+n,'expires_at':9999999999,'topic':f'confirmed-{n}'}],now=1+n)
-    row=store.list_plan(umo,day)[-1]
-    store.finish(row['opportunity_id'],'SENT_CONFIRMED','receipt')
+    stamp=time.time()+n
+    store.save_plan(umo,day,[{'planned_at':stamp-1,'expires_at':stamp+999999,'topic':f'confirmed-{n}'}],now=stamp-2)
+    row=store.list_plan(umo,day)[-1]; store.claim(row['opportunity_id'],now=stamp)
+    attempt,reason=store.reserve_delivery(row['opportunity_id'],umo,0,9999999999,10,0,now=stamp)
+    self.assertIsNotNone(attempt,reason)
+    self.assertTrue(store.finish(row['opportunity_id'],'SENT_CONFIRMED','receipt'))
    contact=store.get_contact(umo)
    self.assertEqual(contact['unanswered'],3)
    cfg={'active_minutes':0,'unanswered_policy':'达到次数后暂停，直到对方发言','unanswered_limit':3,'min_interval_minutes':0}
    self.assertEqual(pause_reason(contact,cfg,time.time()),'unanswered_limit')
    self.assertEqual(normalize_unanswered_policy('progressive'),'progressive')
    self.assertEqual(normalize_unanswered_policy('不因未回复暂停'),'off')
+
  def test_late_plan_target_scales_with_remaining_contact_window(self):
   from datetime import datetime
   with tempfile.TemporaryDirectory() as d:

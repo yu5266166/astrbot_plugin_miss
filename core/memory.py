@@ -10,22 +10,33 @@ class MemoryCompanionBridge:
     """
     LIVINGMEMORY_ID='lxfight/astrbot_plugin_livingmemory'
     NAME='astrbot_plugin_memory_companion'
-    def __init__(self,context,config): self.context=context; self.config=config
+    def __init__(self, context, config, contacts=None):
+        self.context, self.config, self.contacts = context, config, contacts
 
-    def _grants(self):
-        value=self.config.get('livingmemory_grants','')
-        if isinstance(value,dict): return value
-        if isinstance(value,str) and value.strip():
-            try:
-                result=json.loads(value)
-                return result if isinstance(result,dict) else {}
-            except (TypeError,ValueError):
-                return {}
-        return {}
+    def _grant_for(self, umo):
+        value = self.config.get('livingmemory_grants', self.config.get('livingmemory_grant', ''))
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return '', ''
+            if value.startswith(('{', '[', '"')):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    return '', 'livingmemory_invalid_mapping'
+            if isinstance(value, str):
+                # LivingMemory validates the grant's bound origin/persona on every read.
+                # A single admin-issued grant is therefore safe to try for the selected
+                # contact; a mismatched contact is rejected by LivingMemory and falls back.
+                return value.strip(), ''
+        if not isinstance(value, dict):
+            return '', 'livingmemory_invalid_mapping'
+        grant = next((v for k, v in value.items() if str(k).strip() == umo), '')
+        if not isinstance(grant, str):
+            return '', 'livingmemory_invalid_mapping'
+        return grant.strip(), ''
 
-    async def _livingmemory(self,umo,query):
-        grant=str(self._grants().get(umo,'') or '').strip()
-        if not grant: return '', 'livingmemory_grant_missing'
+    async def _livingmemory(self, umo, grant):
         registry=getattr(self.context,'service',None)
         require=getattr(registry,'require',None)
         if not callable(require): return '', 'livingmemory_service_unavailable'
@@ -34,6 +45,7 @@ class MemoryCompanionBridge:
                 service=await require(self.LIVINGMEMORY_ID,'memory-recall',timeout=0)
                 hits=await service.recent(grant=grant,origin=umo,
                     limit=max(1,min(20,int(self.config.get('memory_count',6)))))
+            if not isinstance(hits,list): return '', 'livingmemory_invalid_response'
             texts=[]; remaining=max(100,min(6000,int(self.config.get('memory_max_chars',1800))))
             for hit in hits or []:
                 text=hit.get('text','') if isinstance(hit,dict) else ''
@@ -51,16 +63,18 @@ class MemoryCompanionBridge:
     async def recall(self,umo,identity,query):
         if not self.config.get('memory_enabled',False): return '', 'memory_disabled'
         if split_umo(umo)[1]!='FriendMessage': return '', 'memory_scope_denied'
-        grant=str(self._grants().get(umo,'') or '').strip()
+        grant, lm_reason = self._grant_for(umo)
         if grant:
-            lm_text,lm_reason=await self._livingmemory(umo,query)
-            if lm_text: return lm_text,lm_reason
-        else:
-            lm_reason='livingmemory_not_authorized'
-        mc_text,mc_reason=await self._recall_memory_companion(umo,identity,query)
-        if mc_text: return mc_text,'memorycompanion_fallback' if grant else 'memorycompanion_ok'
-        if grant: return '',f'{lm_reason};{mc_reason}'
-        return '',mc_reason
+            lm_text, lm_reason = await self._livingmemory(umo, grant)
+            if lm_reason == 'livingmemory_ok':
+                return lm_text, lm_reason
+        try:
+            mc_text, mc_reason = await self._recall_memory_companion(umo, identity, query)
+        except Exception:
+            mc_text, mc_reason = '', 'memory_bridge_error'
+        if mc_reason == 'memory_ok':
+            mc_reason = 'memorycompanion_fallback' if lm_reason else 'memorycompanion_ok'
+        return mc_text, f'{lm_reason};{mc_reason}' if lm_reason else mc_reason
 
     async def _recall_memory_companion(self,umo,identity,query):
         getter=getattr(self.context,'get_registered_star',None); metadata=getter(self.NAME) if getter else None

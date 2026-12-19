@@ -140,7 +140,7 @@
             "type": "string",
             "default": "",
             "secret": true,
-            "description": "LivingMemory记忆授权（可选：诊断-API配置授权，留空时使用《我会牢牢记得你》）。"
+            "description": "LivingMemory记忆授权（可选：填单个授权码；多联系人用“完整私聊UMO:授权码”的JSON映射，留空时使用《我会牢牢记得你》）。"
           },
           "memory_max_chars": {
             "type": "int",

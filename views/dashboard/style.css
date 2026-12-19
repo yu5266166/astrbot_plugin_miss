@@ -15,3 +15,5 @@ body{background:radial-gradient(ellipse at 12% 0%,#eeedff 0,transparent 31%),var
 
 .live{align-items:flex-start}.live-copy{display:grid;gap:4px}.live-copy small{font-size:11px;color:#8b95a7;white-space:nowrap}
 @media(max-width:560px){.live-copy small{white-space:normal}}
+.memory-check{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0;color:#58657d}
+.live-copy #memory-connection{white-space:normal;overflow-wrap:anywhere;max-width:320px;line-height:1.55}

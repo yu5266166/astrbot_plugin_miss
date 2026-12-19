@@ -73,7 +73,9 @@ class MissStorage:
                 'platform': "TEXT NOT NULL DEFAULT ''", 'generation': 'INTEGER NOT NULL DEFAULT 0',
                 'evaluate_at': 'REAL NOT NULL DEFAULT 0', 'topic': "TEXT NOT NULL DEFAULT ''",
                 'followup': "TEXT NOT NULL DEFAULT ''", 'follow_status': "TEXT NOT NULL DEFAULT ''",
-                'display_name': "TEXT NOT NULL DEFAULT ''", 'in_whitelist': 'INTEGER NOT NULL DEFAULT 0'})
+                'display_name': "TEXT NOT NULL DEFAULT ''", 'in_whitelist': 'INTEGER NOT NULL DEFAULT 0',
+                'memory_state': "TEXT NOT NULL DEFAULT 'not_checked'", 'memory_plugin': "TEXT NOT NULL DEFAULT ''",
+                'memory_reason': "TEXT NOT NULL DEFAULT 'not_checked'", 'memory_checked_at': 'REAL NOT NULL DEFAULT 0'})
             self._add_columns(db, 'opportunities', {
                 'reserved_at': 'REAL', 'generation': 'INTEGER', 'invalid_if': "TEXT NOT NULL DEFAULT ''",
                 'source': "TEXT NOT NULL DEFAULT ''", 'body_hash': 'TEXT', 'kind': "TEXT NOT NULL DEFAULT 'daily'",
@@ -81,8 +83,7 @@ class MissStorage:
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_send ON opportunities(umo) WHERE status='SENDING'")
             # Drafts are regenerated from current history at send time; remove any legacy persisted copies.
             db.execute("UPDATE opportunities SET draft='' WHERE draft!=''")
-            # Remove canceled revision snapshots and duplicate still-pending topics left by older builds.
-            db.execute("DELETE FROM opportunities WHERE status='CANCELLED' AND reason='plan_revised'")
+            # Retain legacy revision snapshots for audit, but hide them from the active itinerary.
             pending=db.execute("SELECT opportunity_id,umo,plan_date,topic FROM opportunities WHERE status='PENDING' ORDER BY umo,plan_date,planned_at,created_at").fetchall()
             kept={}
             for row in pending:
@@ -92,7 +93,7 @@ class MissStorage:
                 group=(row['umo'],row['plan_date'])
                 duplicate=any(key and (key==prev or key in prev or prev in key or SequenceMatcher(None,key,prev).ratio()>=0.78) for prev in kept.get(group,[]))
                 if duplicate:
-                    db.execute("DELETE FROM opportunities WHERE opportunity_id=? AND status='PENDING'",(row['opportunity_id'],))
+                    db.execute("UPDATE opportunities SET status='CANCELLED',reason='duplicate_pending_topic' WHERE opportunity_id=? AND status='PENDING'",(row['opportunity_id'],))
                     db.execute("INSERT INTO audits(at,umo_hash,stage,status,reason,ref) VALUES(?,?,?,?,?,?)",(time.time(),hashlib.sha256(str(row['umo']).encode('utf-8')).hexdigest()[:12],'plan_cleanup','REMOVED','duplicate_pending_topic',row['opportunity_id']))
                 else:
                     kept.setdefault(group,[]).append(key)
@@ -155,12 +156,50 @@ class MissStorage:
             if enabled_only: query += ' AND enabled=1'
             return [dict(r) for r in db.execute(query+' ORDER BY display_name,umo')]
 
+    def set_memory_state(self, umo, state, plugin='', reason='', checked_at=None):
+        self.ensure_contact(umo)
+        with self.conn(True) as db:
+            db.execute('UPDATE contacts SET memory_state=?,memory_plugin=?,memory_reason=?,memory_checked_at=? WHERE umo=?',
+                       (str(state or 'not_checked')[:32], str(plugin or '')[:80], str(reason or '')[:120], time.time() if checked_at is None else float(checked_at), umo))
+        return self.get_contact(umo)
+
+    def get_memory_state(self, umo):
+        row = self.get_contact(umo) or {}
+        return {'state': row.get('memory_state') or 'not_checked', 'plugin': row.get('memory_plugin') or '',
+                'reason': row.get('memory_reason') or 'not_checked', 'checked_at': float(row.get('memory_checked_at') or 0)}
+
+    def cancel_pending_for_contact(self, umo, reason='contact_removed', stale_plan=True):
+        now = time.time()
+        with self.conn(True) as db:
+            db.execute("UPDATE opportunities SET status='CANCELLED',reason=?,draft='',updated_at=? WHERE umo=? AND status IN ('PENDING','PROCESSING')",
+                       (str(reason)[:100], now, umo))
+            db.execute('UPDATE contacts SET generation=generation+1 WHERE umo=?', (umo,))
+            if stale_plan:
+                db.execute("UPDATE plans SET status='STALE',updated_at=? WHERE umo=? AND plan_date>=date('now','-1 day')", (now, umo))
+
+    def mark_plan_stale(self, umo, plan_date=None):
+        with self.conn(True) as db:
+            if plan_date:
+                db.execute("UPDATE plans SET status='STALE',updated_at=? WHERE umo=? AND plan_date=?", (time.time(), umo, plan_date))
+            else:
+                db.execute("UPDATE plans SET status='STALE',updated_at=? WHERE umo=?", (time.time(), umo))
+
     def set_whitelisted(self, umo, enabled=True, display_name=None):
         self.ensure_contact(umo)
         with self.conn(True) as db:
             db.execute('UPDATE contacts SET in_whitelist=?,display_name=COALESCE(?,display_name),enabled=CASE WHEN ?=1 THEN enabled ELSE 0 END WHERE umo=?',
                        (int(bool(enabled)),display_name,int(bool(enabled)),umo))
         return self.get_contact(umo)
+
+    def plan_state(self, umo, local, rows, retry):
+        day = local.date().isoformat()
+        if self.has_plan(umo, day):
+            return 'SAVED' if rows else 'SAVED_EMPTY'
+        if retry:
+            if local.hour >= 22 or local.timestamp() >= retry['deadline']:
+                return 'RETRY_EXHAUSTED'
+            return 'RETRY_DUE' if local.timestamp() >= retry['next_retry'] else 'RETRY_WAIT'
+        return 'NO_REMAINING_SLOTS' if local.hour >= 22 else 'NOT_GENERATED'
 
     def schedule_retry(self, umo, plan_date, next_retry, deadline, reason):
         with self.conn(True) as db:
@@ -191,6 +230,8 @@ class MissStorage:
             db.execute("UPDATE opportunities SET status='CANCELLED',reason='user_interrupted',updated_at=? "
                        "WHERE umo=? AND status IN ('PROCESSING','PENDING') AND planned_at<=? AND kind!='sent'",
                        (stamp, umo, stamp))
+            db.execute("UPDATE opportunities SET generation=(SELECT generation FROM contacts WHERE umo=?) WHERE umo=? AND status='PENDING' AND planned_at>?",
+                       (umo, umo, stamp))
         self.audit(umo, 'inbound', 'RECEIVED', 'user_message')
 
     def save_plan(self, umo, plan_date, items, summary='', now=None, expected_generation=None, expected_revision=None, return_details=False):
@@ -204,20 +245,20 @@ class MissStorage:
             actual_revision = int(old['revision']) if old else 0
             if expected_revision is not None and actual_revision != int(expected_revision):
                 raise PlanRevisionConflict('plan_changed_after_preview')
-            total_before = db.execute('SELECT COUNT(*) AS n FROM opportunities WHERE umo=? AND plan_date=?', (umo, plan_date)).fetchone()['n']
+            total_before = db.execute("SELECT COUNT(*) AS n FROM opportunities WHERE umo=? AND plan_date=? AND NOT (status='CANCELLED' AND reason IN ('plan_revised','duplicate_pending_topic'))", (umo, plan_date)).fetchone()['n']
             replaceable = db.execute("SELECT COUNT(*) AS n FROM opportunities WHERE umo=? AND plan_date=? AND status='PENDING' AND planned_at>?", (umo, plan_date, now)).fetchone()['n']
             revision = actual_revision + 1
             db.execute('''INSERT INTO plans(umo,plan_date,revision,created_at,updated_at,status,summary)
                 VALUES(?,?,?,?,?,'ACTIVE',?) ON CONFLICT(umo,plan_date) DO UPDATE SET
                 revision=excluded.revision,updated_at=excluded.updated_at,status='ACTIVE',summary=excluded.summary''',
                 (umo, plan_date, revision, now, now, str(summary)[:500]))
-            # Delete only superseded, unsent opportunities. Delivery attempts and outcomes
+            # Archive only superseded, unsent opportunities. Delivery attempts and outcomes
             # remain immutable and available for accounting/audit.
-            db.execute("DELETE FROM opportunities WHERE umo=? AND plan_date=? AND status='PENDING' AND planned_at>?",
-                       (umo, plan_date, now))
-            # Clean legacy duplicates from versions that represented revisions as rows.
-            db.execute("DELETE FROM opportunities WHERE umo=? AND plan_date=? AND status='CANCELLED' AND reason='plan_revised'",
-                       (umo, plan_date))
+            db.execute("UPDATE opportunities SET status='CANCELLED',reason='plan_revised',updated_at=? WHERE umo=? AND plan_date=? AND status='PENDING' AND planned_at>?",
+                       (now, umo, plan_date, now))
+            db.execute('DELETE FROM plan_retries WHERE umo=? AND plan_date=?', (umo, plan_date))
+            contact = db.execute('SELECT generation FROM contacts WHERE umo=?', (umo,)).fetchone()
+            current_generation = int(contact['generation']) if contact else 0
             for item in items:
                 planned = item.get('planned_at')
                 if hasattr(planned, 'timestamp'):
@@ -234,7 +275,7 @@ class MissStorage:
                     (str(item.get('opportunity_id') or self.new_id()), umo, plan_date, planned, float(expires),
                      str(item.get('topic') or '')[:300], str(item.get('rationale') or '')[:500],
                      '', 'PENDING', revision, now, now, str(item.get('kind') or 'daily'),
-                     str(item.get('source') or 'daily_plan'), item.get('generation'), str(item.get('invalid_if') or '')[:200]))
+                     str(item.get('source') or 'daily_plan'), current_generation, str(item.get('invalid_if') or '')[:200]))
         return {'revision': revision, 'replaced_count': int(replaceable), 'preserved_count': int(total_before - replaceable)} if return_details else revision
 
     def plan_revision(self, umo, plan_date):
@@ -244,11 +285,15 @@ class MissStorage:
 
     def has_plan(self, umo, plan_date):
         with self.conn() as db:
-            return db.execute('SELECT 1 FROM plans WHERE umo=? AND plan_date=?', (umo, plan_date)).fetchone() is not None
+            return db.execute("SELECT 1 FROM plans WHERE umo=? AND plan_date=? AND status='ACTIVE'", (umo, plan_date)).fetchone() is not None
 
     def list_plan(self, umo, plan_date):
         with self.conn() as db:
-            return [dict(r) for r in db.execute('SELECT * FROM opportunities WHERE umo=? AND plan_date=? ORDER BY planned_at', (umo, plan_date))]
+            return [dict(r) for r in db.execute("SELECT * FROM opportunities WHERE umo=? AND plan_date=? AND NOT (status='CANCELLED' AND reason IN ('plan_revised','duplicate_pending_topic')) ORDER BY planned_at", (umo, plan_date))]
+
+    def expire_pending(self, now):
+        with self.conn(True) as db:
+            db.execute("UPDATE opportunities SET status='EXPIRED',reason='expired',updated_at=? WHERE status='PENDING' AND expires_at<=?", (now, now))
 
     def due(self, now=None):
         now = time.time() if now is None else float(now)
@@ -258,7 +303,7 @@ class MissStorage:
     def claim(self, opportunity_id, now=None):
         now = time.time() if now is None else float(now)
         with self.conn(True) as db:
-            cur = db.execute("UPDATE opportunities SET status='PROCESSING',updated_at=? WHERE opportunity_id=? AND status='PENDING' AND planned_at<=? AND expires_at>? AND next_evaluation_at<=?", (now, opportunity_id, now, now, now))
+            cur = db.execute("UPDATE opportunities SET status='PROCESSING',generation=(SELECT generation FROM contacts WHERE contacts.umo=opportunities.umo),updated_at=? WHERE opportunity_id=? AND status='PENDING' AND planned_at<=? AND expires_at>? AND next_evaluation_at<=?", (now, opportunity_id, now, now, now))
             if not cur.rowcount:
                 return None
             row = db.execute('SELECT * FROM opportunities WHERE opportunity_id=?', (opportunity_id,)).fetchone()
@@ -273,7 +318,7 @@ class MissStorage:
             for umo in uncertain:
                 # Unknown delivery consumes quota/cooldown, but is not confirmed as received.
                 db.execute('UPDATE contacts SET last_sent=? WHERE umo=?', (now, umo))
-            db.execute("UPDATE opportunities SET status='SKIPPED_RULE',reason='restart_during_evaluation',draft='',updated_at=? WHERE status='PROCESSING'", (now,))
+            db.execute("UPDATE opportunities SET status='MODEL_ERROR',reason='restart_during_evaluation',draft='',updated_at=? WHERE status='PROCESSING'", (now,))
 
     def evaluation_gate(self, opportunity_id, umo, max_count, min_interval, now=None, unanswered_limit=3, policy='pause'):
         now = time.time() if now is None else float(now)
@@ -290,6 +335,15 @@ class MissStorage:
             if contact['last_sent'] and now-contact['last_sent']<min_interval: return 'min_interval'
             return ''
 
+    def end_evaluation(self, opportunity_id, status, reason):
+        """Never overwrite a cancellation that won the race with a model response."""
+        if status not in {'MODEL_ERROR', 'SKIPPED_RULE', 'EXPIRED', 'CANCELLED'}:
+            raise ValueError('invalid_evaluation_status')
+        with self.conn(True) as db:
+            cur = db.execute("UPDATE opportunities SET status=?,reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'",
+                             (status, str(reason)[:100], time.time(), opportunity_id))
+            return bool(cur.rowcount)
+
     def retry_model_timeout(self, opportunity_id, now=None, max_attempts=3):
         """Persist bounded retries for model evaluation only, never platform sends."""
         now = time.time() if now is None else float(now)
@@ -301,7 +355,7 @@ class MissStorage:
             attempts = int(row['evaluation_attempts']) + 1
             if attempts >= int(max_attempts):
                 reason = f'model_timeout_attempts_{attempts}'
-                db.execute("UPDATE opportunities SET evaluation_attempts=?,status='SKIPPED_RULE',reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, reason, now, opportunity_id))
+                db.execute("UPDATE opportunities SET evaluation_attempts=?,status='MODEL_ERROR',reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, reason, now, opportunity_id))
                 return {'retry': False, 'attempts': attempts, 'reason': reason}
             next_at = now + delays[min(attempts - 1, len(delays) - 1)]
             if next_at >= float(row['expires_at']):
@@ -310,22 +364,26 @@ class MissStorage:
             db.execute("UPDATE opportunities SET evaluation_attempts=?,next_evaluation_at=?,status='PENDING',reason='model_timeout_retry_scheduled',draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, next_at, now, opportunity_id))
             return {'retry': True, 'attempts': attempts, 'next_retry_at': next_at, 'reason': 'model_timeout_retry_scheduled'}
 
-    def finish_as_rule_skip(self, opportunity_id, reason):
-        with self.conn(True) as db:
-            db.execute("UPDATE opportunities SET status='SKIPPED_RULE',reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status IN ('PENDING','PROCESSING')", (str(reason)[:100], time.time(), opportunity_id))
-
     def reserve_delivery(self, opportunity_id, umo, day_start, day_end, max_count, min_interval, now=None, unanswered_limit=3, policy='pause'):
         now = time.time() if now is None else float(now)
         attempt = uuid.uuid4().hex
         with self.conn(True) as db:
             row = db.execute('SELECT * FROM opportunities WHERE opportunity_id=? AND umo=?', (opportunity_id, umo)).fetchone()
-            if not row or row['status'] not in ('PROCESSING','PENDING'):
+            if not row or row['status'] != 'PROCESSING':
                 return None, 'candidate_not_pending'
             if row['expires_at'] <= now:
                 db.execute("UPDATE opportunities SET status='EXPIRED',reason='expired',updated_at=? WHERE opportunity_id=?", (now, opportunity_id)); return None, 'expired'
             contact = db.execute('SELECT * FROM contacts WHERE umo=?', (umo,)).fetchone()
             if not contact:
                 return None, 'contact_missing'
+            if not contact['enabled'] or not contact['in_whitelist']:
+                return None, 'not_whitelisted'
+            if row['generation'] != contact['generation']:
+                return None, 'user_interrupted'
+            if not (day_start <= now < day_end):
+                return None, 'expired'
+            if db.execute("SELECT 1 FROM opportunities WHERE umo=? AND status='SENDING'", (umo,)).fetchone():
+                return None, 'delivery_in_progress'
             gate = pause_reason(dict(contact), {'active_minutes': 0, 'unanswered_policy': policy,
                 'unanswered_limit': unanswered_limit, 'min_interval_minutes': min_interval / 60}, now)
             if gate:
@@ -335,20 +393,22 @@ class MissStorage:
                 return None, 'daily_limit'
             if contact['last_sent'] and now - contact['last_sent'] < min_interval:
                 return None, 'min_interval'
-            cur = db.execute("UPDATE opportunities SET status='SENDING',attempt_id=?,reserved_at=?,updated_at=?,draft='' WHERE opportunity_id=? AND status IN ('PROCESSING','PENDING')", (attempt, now, now, opportunity_id))
+            cur = db.execute("UPDATE opportunities SET status='SENDING',attempt_id=?,reserved_at=?,updated_at=?,draft='' WHERE opportunity_id=? AND status='PROCESSING'", (attempt, now, now, opportunity_id))
             if not cur.rowcount:
                 return None, 'candidate_not_pending'
             return attempt, ''
 
     def finish(self, opportunity_id, status, reason='', delivery_ref=''):
         with self.conn(True) as db:
-            row = db.execute('SELECT umo FROM opportunities WHERE opportunity_id=?', (opportunity_id,)).fetchone()
+            if status not in {'SEND_FAILED','DELIVERY_UNKNOWN','SENT_CONFIRMED'}:
+                raise ValueError('invalid_delivery_status')
+            row = db.execute("SELECT umo,generation FROM opportunities WHERE opportunity_id=? AND status='SENDING'", (opportunity_id,)).fetchone()
             if not row:
                 return False
             db.execute('UPDATE opportunities SET status=?,reason=?,delivery_ref=?,draft=\'\',updated_at=? WHERE opportunity_id=?',
                        (status, str(reason)[:100], str(delivery_ref or '')[:200], time.time(), opportunity_id))
             if status == 'SENT_CONFIRMED':
-                db.execute('UPDATE contacts SET last_sent=?,unanswered=unanswered+1 WHERE umo=?', (time.time(), row['umo']))
+                db.execute('UPDATE contacts SET last_sent=?,unanswered=unanswered+(generation=?) WHERE umo=?', (time.time(), row['generation'], row['umo']))
             elif status == 'DELIVERY_UNKNOWN':
                 # Charge quota and cooldown, but never infer an unanswered message without confirmation.
                 db.execute('UPDATE contacts SET last_sent=? WHERE umo=?', (time.time(), row['umo']))
@@ -364,6 +424,9 @@ class MissStorage:
             row = db.execute("SELECT COUNT(*) n FROM opportunities WHERE umo=? AND plan_date=? AND status IN ('SENDING','SENT_CONFIRMED','DELIVERY_UNKNOWN')", (umo, plan_date)).fetchone()
             return int(row['n'])
 
-    def audits(self, limit=200):
+    def audits(self, limit=200, umo=None):
         with self.conn() as db:
-            return [dict(r) for r in db.execute('SELECT at,umo_hash,stage,status,reason,ref FROM audits ORDER BY id DESC LIMIT ?', (max(1,min(int(limit),1000)),))]
+            limit_value=max(1,min(int(limit),1000))
+            if umo:
+                return [dict(r) for r in db.execute('SELECT at,umo_hash,stage,status,reason,ref FROM audits WHERE umo_hash=? ORDER BY id DESC LIMIT ?', (self.safe_hash(umo), limit_value))]
+            return [dict(r) for r in db.execute('SELECT at,umo_hash,stage,status,reason,ref FROM audits ORDER BY id DESC LIMIT ?', (limit_value,))]

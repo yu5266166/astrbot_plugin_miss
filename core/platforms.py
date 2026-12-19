@@ -15,6 +15,7 @@ async def send_text(context,umo,text):
     if name in QQ_OFFICIAL:
         if not re.fullmatch(r'[A-Za-z0-9_-]+',sid): return False
         from botpy.http import Route
+        # botpy's retry guard uses 2 to allow one request and stop its connection-reset recursion.
         return await platform.client.api._http.request(Route('POST','/v2/users/{openid}/messages',openid=sid),retry_time=2,json={'content':text,'msg_type':0})
     if name=='telegram': return await platform.client.send_message(chat_id=sid,text=text)
     if name=='aiocqhttp':
