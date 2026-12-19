@@ -30,7 +30,7 @@ def flatten_config(value):
                 out[key]=item
     walk(value); return out
 
-@register('astrbot_plugin_miss','AstrBot Community','我想您了（主动消息）','2.0.8')
+@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.9')
 class MissStar(Star):
     def __init__(self,context:Context,config:dict):
         super().__init__(context); self.context=context; self.config=flatten_config(config or {})

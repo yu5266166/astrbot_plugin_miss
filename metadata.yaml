@@ -2,8 +2,8 @@ name: astrbot_plugin_miss
 display_name: 我想您了（主动消息）
 logo: logo.png
 desc: 让 Bot 像恋人或亲密朋友一样惦记你、关心你，并结合主人格、近期对话与每日行程，在私聊中自然发起主动消息；不合适时也会选择跳过。
-version: 2.0.8
-author: yu5266166
+version: 2.0.9
+author: 黎漫漫
 repo: https://github.com/yu5266166/astrbot_plugin_miss
 support_platforms:
   - aiocqhttp
@@ -21,4 +21,3 @@ views:
   - name: dashboard
     title: 日常陪伴
     description: 查看今日计划、预览及发送状态
-
