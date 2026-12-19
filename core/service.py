@@ -1,14 +1,14 @@
-import asyncio, json, logging, time, re, uuid
+import asyncio, json, time, re, uuid
 from difflib import SequenceMatcher
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from astrbot.api import logger
 from .jev import SystemOneJev, JevError
 from .platforms import send_text, message_id
 from .memory import MemoryCompanionBridge
 from .weather import OpenMeteo
 from .schedule import daily_limit, build_opportunities, in_period, minutes, normalize_unanswered_policy
 from .storage import PlanRevisionConflict
-logger=logging.getLogger('AstrBot.Miss')
 MODEL_TIMEOUT_SECONDS=120
 PROVIDER_TIMEOUT_GRACE_SECONDS=15
 WINDOWS=('07:30-11:00','11:00-17:00','17:00-22:00')

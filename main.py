@@ -1,7 +1,8 @@
-import asyncio, logging, time
+import asyncio, time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.api.web import json_response, request
@@ -9,7 +10,6 @@ from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 from .core.storage import MissStorage
 from .core.service import CompanionService
 from .core.schedule import daily_limit, normalize_unanswered_policy
-logger=logging.getLogger('AstrBot.Miss')
 def flatten_config(value):
     """Accept AstrBot's flat runtime config and nested section-shaped configs."""
     if not isinstance(value,dict): return {}
@@ -30,7 +30,7 @@ def flatten_config(value):
                 out[key]=item
     walk(value); return out
 
-@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.10')
+@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.11')
 class MissStar(Star):
     def __init__(self,context:Context,config:dict):
         super().__init__(context); self.context=context; self.config=flatten_config(config or {})
