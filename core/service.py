@@ -13,7 +13,7 @@ from .storage import PlanRevisionConflict
 MODEL_TIMEOUT_SECONDS=120
 PROVIDER_TIMEOUT_GRACE_SECONDS=15
 WINDOWS=('07:30-11:00','11:00-17:00','17:00-22:00')
-RULES='''你是熟悉用户的亲密陪伴者。严格沿用当前会话选中的主人格及其性格、身份、说话习惯和背景。计划中的角色日常可以合理演绎：根据当地时刻与主人格背景，写出“我此刻在做什么、因什么自然想起对方、想如何关心对方”，让联系像恋人或亲密朋友间自然发生，而不是客服式问候。角色自己的地点和活动属于沉浸式表达，不是现实事实；绝不推断或编造用户此刻的地点、行程、心情、健康或近况。只把聊天、天气和记忆中明确可用的内容作为关于用户的事实。不要重复当天已使用的主题、活动或表达，不追问未回复消息，不写模板问候或客服式收尾。宁可少安排或返回空计划，也优先安排频率档位允许的不同联系机会，但不得重复或编造用户近况；机会代表待评估时机，不保证发送。每个机会应有独特主题、简短依据和自然草稿。严格只返回JSON。'''
+RULES='''你是熟悉用户的亲密陪伴者。严格沿用当前会话选中的主人格及其性格、身份、说话习惯和背景。计划中的角色日常可以合理演绎：根据当地时刻与主人格背景，写出“我此刻在做什么、因什么自然想起对方、想如何关心对方”，让联系像恋人或亲密朋友间自然发生，而不是客服式问候。角色自己的地点和活动属于沉浸式表达，不是现实事实；绝不推断或编造用户此刻的地点、行程、心情、健康或近况。只把聊天、天气和记忆中明确可用的内容作为关于用户的事实。不要重复当天已使用的主题、活动、关怀目的或表达，不追问未回复消息，不写模板问候或客服式收尾。宁可少安排或返回空计划，也不要用换词方式凑满次数。每个机会必须有独特的 topic_key 和 activity_key；同一活动族只能安排一次。机会代表待评估时机，不保证发送。严格只返回JSON。'''
 
 def _topic_key(value):
     text=str(value or '').casefold()
@@ -21,19 +21,92 @@ def _topic_key(value):
         text=text.replace(old,new)
     return re.sub(r'[^\w]+','',text,flags=re.UNICODE)
 
+_ACTIVITY_FAMILIES = (
+    ('morning_greeting', ('早安','早上好','晨安','起床','清晨问候')),
+    ('night_greeting', ('晚安','睡前','夜里','道安','入睡')),
+    ('rest', ('休息','小憩','小睡','午睡','放松','歇会','醒神')),
+    ('hydration', ('喝水','饮水','温水','水杯','补水')),
+    ('meal', ('早餐','午餐','午饭','晚餐','吃饭','用餐','饭点','加餐')),
+    ('music', ('音乐','歌曲','新歌','歌单','听歌')),
+    ('video', ('电影','影视','电视剧','视频','剧集','综艺')),
+    ('reading', ('读书','阅读','书','文章','小说','书单')),
+    ('work_study', ('工作','学习','上课','会议','办公','任务','作业')),
+    ('weather', ('天气','下雨','降温','升温','晴天','阴天','气温')),
+    ('exercise', ('运动','散步','跑步','锻炼','拉伸','健身')),
+    ('generic_checkin', ('问候','关心','想你','惦记','陪伴','联系')),
+)
+
+def _activity_family(value):
+    text = str(value or '').casefold()
+    matches = [family for family, words in _ACTIVITY_FAMILIES if any(word in text for word in words)]
+    # A generic expression is only used when no concrete activity was identified.
+    return matches[0] if matches else ''
+
+def _topic_text(value):
+    if isinstance(value, dict):
+        return ' '.join(str(value.get(key) or '') for key in ('topic', 'topic_key', 'activity_key', 'rationale', 'draft'))
+    return str(value or '')
+
+def _topic_signatures(value):
+    text = _topic_text(value)
+    topic = value.get('topic') if isinstance(value, dict) else value
+    topic_key = value.get('topic_key') if isinstance(value, dict) else ''
+    activity_key = value.get('activity_key') if isinstance(value, dict) else ''
+    care_key = value.get('care_key') if isinstance(value, dict) else ''
+    signatures = set()
+    normalized_topic = _topic_key(topic)
+    if normalized_topic:
+        signatures.add(('topic', normalized_topic))
+    normalized_key = _topic_key(topic_key)
+    if normalized_key:
+        signatures.add(('topic_key', normalized_key))
+    if activity_key:
+        activity_normalized = _topic_key(activity_key)
+        if activity_normalized:
+            signatures.add(('activity_key', activity_normalized))
+    if care_key:
+        care_normalized = _topic_key(care_key)
+        if care_normalized:
+            signatures.add(('care', care_normalized))
+    family = _activity_family(topic) or _activity_family(activity_key)
+    if family:
+        signatures.add(('activity', family))
+    return signatures, str(topic or '').strip(), text
+
+def _activity_families(values):
+    families=[]
+    for value in values:
+        signatures, _, _ = _topic_signatures(value)
+        families.extend(key for kind,key in signatures if kind == 'activity')
+    return list(dict.fromkeys(families))
+
 def _similar_topic(left,right):
     a,b=_topic_key(left),_topic_key(right)
     if not a or not b: return False
     if a==b or a in b or b in a: return True
     return SequenceMatcher(None,a,b).ratio()>=0.78
 
-def deduplicate_opportunities(items, reserved=()):
-    """Keep the first unique topic/activity, including topics already used today."""
-    accepted=[]; seen=[str(x or '') for x in reserved if str(x or '').strip()]
+def deduplicate_opportunities(items, reserved=(), return_stats=False):
+    """Keep the first unique topic and activity family, including today's history.
+
+    ``reserved`` accepts old topic strings for compatibility and full opportunity
+    rows for the stronger topic/activity/rationale comparison.
+    """
+    accepted=[]; reserved_values=list(reserved or ()); dropped=0
+    seen=[_topic_signatures(value) for value in reserved_values if _topic_text(value).strip()]
     for item in items:
-        topic=str(item.get('topic') or '').strip()
-        if not topic or any(_similar_topic(topic,old) for old in seen): continue
-        seen.append(topic); accepted.append(item)
+        signatures, topic, text = _topic_signatures(item)
+        duplicate = not topic or any(
+            (signatures & old_signatures)
+            or (topic and old_topic and _similar_topic(topic, old_topic))
+            for old_signatures, old_topic, old_text in seen
+        )
+        if duplicate:
+            dropped += 1
+            continue
+        seen.append((signatures, topic, text)); accepted.append(item)
+    if return_stats:
+        return accepted, dropped
     return accepted
 
 def _safe_expires_minutes(row, default=45):
@@ -379,10 +452,12 @@ class CompanionService:
             today_rows=existing
             replaceable={'PENDING','PROCESSING'}
             protected_rows=[r for r in today_rows if r['status'] not in replaceable]
-            protected_topics=[r['topic'] for r in protected_rows if r.get('topic')]
-            prior_future_topics=[r['topic'] for r in today_rows if r['status'] in replaceable and r.get('planned_at',0)>now_ts and r.get('topic')]
-            avoid_topics=list(dict.fromkeys(protected_topics+prior_future_topics))
-            prompt=json.dumps({'instruction':RULES,'task':'生成今天剩余联系时段的日常陪伴计划。每个机会必须是不同的角色日常片段与互动主题，结合主人格背景和对应当地时刻，清楚体现角色正在做什么、由何事自然想起联系人、如何关心；角色地点活动允许演绎但不得冒充现实事实或编造用户近况。排除 avoid_topics 中已安排或已用主题，机会之间也不得重复。本次应尽量准确安排 scheduled_times 的全部时段，每个机会 index 必须对应时段下标；不得因为一般性理由减少数量，允许不同的主人格日常场景自然地联系联系人。每项 rationale 简述角色场景与想到联系人的自然缘由，draft 是自然亲密而非模板式表达。严格返回 JSON 对象，格式: {"summary":"短摘要","opportunities":[{"index":0,"topic":"具体独特主题","rationale":"角色当下场景及联系缘由","expires_minutes":45,"draft":""}]}。','local_date':day.isoformat(),'local_time':local.isoformat(),'timezone':str(local.tzinfo),'scheduled_times':[x.isoformat() for x in times],'daily_target':target_count,'already_accounted':self._counted_opportunities(today_rows,now_ts),'requested_count':count,'available_slots':len(times),'avoid_topics':avoid_topics,'history':messages,'optional_memory':memory_text,'weather_facts':weather_text},ensure_ascii=False)
+            # All visible same-day opportunities are reserved, including already
+            # evaluated and delivery-unknown rows. Replaced legacy rows are hidden
+            # by list_plan and therefore do not block a fresh plan.
+            dedup_reserved=list(today_rows)
+            avoid_topics=list(dict.fromkeys(r['topic'] for r in dedup_reserved if r.get('topic')))
+            prompt=json.dumps({'instruction':RULES,'task':'生成今天剩余联系时段的日常陪伴计划。每个机会必须是不同的角色日常片段、互动主题和活动族，结合主人格背景和对应当地时刻，清楚体现角色正在做什么、由何事自然想起联系人、如何关心；角色地点活动允许演绎但不得冒充现实事实或编造用户近况。排除 avoid_topics 中已安排或已用主题，机会之间也不得重复。每项必须返回唯一 topic_key 和 activity_key；同一活动族只能出现一次。本次应尽量准确安排 scheduled_times 的全部时段，每个机会 index 必须对应时段下标；宁可少安排，也不能用换词方式凑满数量。每项 rationale 简述角色场景与想到联系人的自然缘由，draft 是自然亲密而非模板式表达。严格返回 JSON 对象，格式: {"summary":"短摘要","opportunities":[{"index":0,"topic":"具体独特主题","topic_key":"unique_topic_key","activity_key":"activity_family","rationale":"角色当下场景及联系缘由","expires_minutes":45,"draft":""}]}。','local_date':day.isoformat(),'local_time':local.isoformat(),'timezone':str(local.tzinfo),'scheduled_times':[x.isoformat() for x in times],'daily_target':target_count,'already_accounted':self._counted_opportunities(today_rows,now_ts),'requested_count':count,'available_slots':len(times),'avoid_topics':avoid_topics,'history':messages,'optional_memory':memory_text,'weather_facts':weather_text},ensure_ascii=False)
             try:
                 text=await self.call_model(prompt,umo,purpose="plan")
                 try:
@@ -405,31 +480,35 @@ class CompanionService:
                     seen.add(idx)
                     at=times[idx].timestamp(); exp=_safe_expires_minutes(row)*60
                     if not preview and at<=time.time(): continue
-                    items.append({'planned_at':at,'expires_at':at+exp,'topic':str(row.get('topic',''))[:160],'rationale':str(row.get('rationale',''))[:300],'draft':str(row.get('draft',''))[:500]})
-                items=deduplicate_opportunities(items,avoid_topics)
+                    items.append({'planned_at':at,'expires_at':at+exp,'topic':str(row.get('topic',''))[:160],'topic_key':str(row.get('topic_key',''))[:100],'activity_key':str(row.get('activity_key',''))[:100],'care_key':str(row.get('care_key',''))[:100],'rationale':str(row.get('rationale',''))[:300],'draft':str(row.get('draft',''))[:500]})
+                items, duplicate_filtered = deduplicate_opportunities(items, dedup_reserved, return_stats=True)
                 fill_attempted=False
                 if raw and len(items)<len(times):
                     fill_attempted=True
                     used_indexes={next((i for i,slot in enumerate(times) if int(slot.timestamp())==int(item['planned_at'])),None) for item in items}
                     missing=[{'index':i,'planned_at':slot.isoformat()} for i,slot in enumerate(times) if i not in used_indexes]
                     try:
-                        fill_prompt=json.dumps({'instruction':RULES,'task':f'只补足缺少的{len(missing)}个不同联系机会。必须覆盖 missing_slots 中每一个下标，不得重复 used_topics，不得减少数量；每项写出主人格此刻活动、自然想到联系人的原因与具体关怀。只返回同一 JSON schema。','missing_slots':missing,'used_topics':avoid_topics+[x['topic'] for x in items],'history':messages,'weather_facts':weather_text,'optional_memory':memory_text},ensure_ascii=False)
+                        fill_prompt=json.dumps({'instruction':RULES,'task':f'只补足缺少的{len(missing)}个不同联系机会。必须覆盖 missing_slots 中每一个下标，不得重复 used_topics 或 used_activity_families，不得减少数量；每项写出主人格此刻活动、自然想到联系人的原因与具体关怀，并返回唯一 topic_key 和 activity_key。宁可返回较少内容，也不能用换词方式重复。只返回同一 JSON schema。','missing_slots':missing,'used_topics':avoid_topics+[x['topic'] for x in items],'used_activity_families':_activity_families(dedup_reserved+items),'history':messages,'weather_facts':weather_text,'optional_memory':memory_text},ensure_ascii=False)
                         fill_data=validate_daily_plan(parse_json_object(await self.call_model(fill_prompt,umo,purpose="plan_fill")),len(times),len(missing))
                         fill_rows=[]
                         for row in fill_data['opportunities']:
                             idx=int(row.get('index',-1))
                             if idx<0 or idx>=len(times) or idx in used_indexes: continue
                             used_indexes.add(idx); at=times[idx].timestamp()
-                            fill_rows.append({'planned_at':at,'expires_at':at+_safe_expires_minutes(row)*60,'topic':str(row.get('topic',''))[:160],'rationale':str(row.get('rationale',''))[:300],'draft':str(row.get('draft',''))[:500]})
-                        items=deduplicate_opportunities(items+fill_rows,avoid_topics)
+                            fill_rows.append({'planned_at':at,'expires_at':at+_safe_expires_minutes(row)*60,'topic':str(row.get('topic',''))[:160],'topic_key':str(row.get('topic_key',''))[:100],'activity_key':str(row.get('activity_key',''))[:100],'care_key':str(row.get('care_key',''))[:100],'rationale':str(row.get('rationale',''))[:300],'draft':str(row.get('draft',''))[:500]})
+                        items, fill_dropped = deduplicate_opportunities(items+fill_rows, dedup_reserved, return_stats=True)
+                        duplicate_filtered += fill_dropped
                     except Exception as fill_exc:
                         logger.info('plan fill pass failed (%s)',type(fill_exc).__name__)
+                self.model_diagnostics.setdefault((umo,'plan'),{}).update({'duplicate_topic_filtered':duplicate_filtered})
                 plan_diag=self.public_model_diagnostics(umo,'plan')
                 if not self.allowed(umo) or (self.storage.get_contact(umo) or {}).get('generation') != generation:
                     self.storage.audit(umo,'plan','CANCELLED','user_interrupted_during_generation',ref)
                     return {'status':'CANCELLED','reason':'user_interrupted','items':[]}
                 items=[r for r in items if r['planned_at']>time.time()]
                 shortfall=max(0,count-len(items))
+                if duplicate_filtered:
+                    plan_diag['underfill_reason']='duplicate_topic_filtered'
                 if preview: return {'status':'PREVIEW','reason':'generated' if items else 'model_returned_empty_plan','items':items,'summary':str(data.get('summary',''))[:500],'target_count':target_count,'accounted_count':self._counted_opportunities(today_rows,now_ts),'requested_count':count,'available_slots':len(times),'shortfall':shortfall,'fill_attempted':fill_attempted,'plan_date':day.isoformat(),'generation':generation,'plan_revision':plan_revision_snapshot,'model_diagnostics':plan_diag}
                 saved=self.storage.save_plan(umo,day.isoformat(),items,str(data.get('summary','')),expected_generation=generation)
                 if saved is None:
@@ -526,7 +605,8 @@ class CompanionService:
             memory_text,memory_reason=await self.recall_memory(umo,{k:identity.get(k,'') or (bot_id if k=='bot_id' else '') for k in ('user_id','bot_id','platform')},'更新今日陪伴计划')
             weather_text,weather_reason=await self.weather.get(self.config.get('weather_city','广州'))
             self.memory_reasons[umo]=memory_reason; self.weather_reasons[umo]=weather_reason
-            protected_topics=[r['topic'] for r in previous if r.get('topic')]
+            dedup_reserved=list(previous)
+            protected_topics=[r['topic'] for r in dedup_reserved if r.get('topic')]
             prompt=json.dumps({
                 'instruction':RULES, 'schema':ADJUSTMENT_SCHEMA,
                 'task':'只调整今天未来的行程。严格返回符合 schema 的 JSON 对象，按 scheduled_times 的零起始 index 安排不同的主人格日常片段及关心方式。不要编造用户近况，不与 protected_topics 或彼此重复。',
@@ -555,13 +635,13 @@ class CompanionService:
                 used_indexes.add(idx)
                 at=slots[idx].timestamp()
                 if at<=time.time(): continue
-                future.append({'planned_at':at,'expires_at':at+_safe_expires_minutes(row)*60,'topic':row.get('topic',''),'rationale':row.get('rationale',''),'draft':row.get('draft',''),'_slot_index':idx})
-            future=deduplicate_opportunities(future,protected_topics)
+                future.append({'planned_at':at,'expires_at':at+_safe_expires_minutes(row)*60,'topic':row.get('topic',''),'topic_key':row.get('topic_key',''),'activity_key':row.get('activity_key',''),'care_key':row.get('care_key',''),'rationale':row.get('rationale',''),'draft':row.get('draft',''),'_slot_index':idx})
+            future, duplicate_filtered = deduplicate_opportunities(future,dedup_reserved,return_stats=True)
             used_indexes={int(r['_slot_index']) for r in future if '_slot_index' in r}
             missing_slots=[{'index':i,'planned_at':slot.isoformat()} for i,slot in enumerate(slots) if i not in used_indexes]
             missing_count=len(missing_slots)
             if missing_count:
-                fill_prompt=json.dumps({'instruction':RULES,'schema':ADJUSTMENT_SCHEMA,'task':f'只补足缺少的 {missing_count} 个未来联系机会，尽量覆盖 missing_slots；每项须有不同主题及主人格场景、自然想到联系人缘由。不可重复或编造用户近况。','missing_slots':missing_slots,'used_topics':protected_topics+[r['topic'] for r in future],'recent_messages':messages,'weather_facts':weather_text,'optional_memory':memory_text},ensure_ascii=False,default=str)
+                fill_prompt=json.dumps({'instruction':RULES,'schema':ADJUSTMENT_SCHEMA,'task':f'只补足缺少的 {missing_count} 个未来联系机会，尽量覆盖 missing_slots；每项须有不同主题、topic_key、activity_key及主人格场景、自然想到联系人缘由。不可重复或编造用户近况，宁可少安排也不要换词重复。','missing_slots':missing_slots,'used_topics':protected_topics+[r['topic'] for r in future],'used_activity_families':_activity_families(dedup_reserved+future),'recent_messages':messages,'weather_facts':weather_text,'optional_memory':memory_text},ensure_ascii=False,default=str)
                 try:
                     fill_data=parse_adjustment(await self.call_model(fill_prompt,umo,purpose="adjustment_fill"))
                     fill_rows=[]
@@ -572,8 +652,9 @@ class CompanionService:
                         used_indexes.add(idx)
                         at=slots[idx].timestamp()
                         if at<=time.time(): continue
-                        fill_rows.append({'planned_at':at,'expires_at':at+_safe_expires_minutes(row)*60,'topic':row.get('topic',''),'rationale':row.get('rationale',''),'draft':row.get('draft',''),'_slot_index':idx})
-                    future=deduplicate_opportunities(future+fill_rows,protected_topics)
+                        fill_rows.append({'planned_at':at,'expires_at':at+_safe_expires_minutes(row)*60,'topic':row.get('topic',''),'topic_key':row.get('topic_key',''),'activity_key':row.get('activity_key',''),'care_key':row.get('care_key',''),'rationale':row.get('rationale',''),'draft':row.get('draft',''),'_slot_index':idx})
+                    future, fill_dropped = deduplicate_opportunities(future+fill_rows,dedup_reserved,return_stats=True)
+                    duplicate_filtered += fill_dropped
                 except Exception as fill_exc:
                     if not future: raise
                     logger.info('plan adjustment fill pass failed (%s)',type(fill_exc).__name__)
@@ -582,8 +663,10 @@ class CompanionService:
             if not self.allowed(umo) or self.local_now(umo).date().isoformat()!=plan_date:
                 self.storage.audit(umo,'adjustment','CANCELLED','adjustment_context_changed'); return
             if not future:
-                self.storage.audit(umo,'adjustment','SKIPPED','model_returned_no_future_opportunities'); return
+                self.storage.audit(umo,'adjustment','SKIPPED','duplicate_topic_filtered' if duplicate_filtered else 'model_returned_no_future_opportunities'); return
             for row in future: row.pop('_slot_index',None)
+            if duplicate_filtered:
+                self.model_diagnostics.setdefault((umo,'adjustment'),{}).update({'duplicate_topic_filtered':duplicate_filtered,'underfill_reason':'duplicate_topic_filtered'})
             saved=self.storage.save_plan(umo,plan_date,future,str(data.get('summary','')),now=finished,expected_generation=generation,expected_revision=revision)
             if saved is None:
                 self.storage.audit(umo,'adjustment','CANCELLED','user_interrupted_during_adjustment'); return

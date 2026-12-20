@@ -79,7 +79,8 @@ class MissStorage:
             self._add_columns(db, 'opportunities', {
                 'reserved_at': 'REAL', 'generation': 'INTEGER', 'invalid_if': "TEXT NOT NULL DEFAULT ''",
                 'source': "TEXT NOT NULL DEFAULT ''", 'body_hash': 'TEXT', 'kind': "TEXT NOT NULL DEFAULT 'daily'",
-                'evaluation_attempts': 'INTEGER NOT NULL DEFAULT 0', 'next_evaluation_at': 'REAL NOT NULL DEFAULT 0'})
+                'evaluation_attempts': 'INTEGER NOT NULL DEFAULT 0', 'next_evaluation_at': 'REAL NOT NULL DEFAULT 0',
+                'topic_key': "TEXT NOT NULL DEFAULT ''", 'activity_key': "TEXT NOT NULL DEFAULT ''", 'care_key': "TEXT NOT NULL DEFAULT ''"})
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_send ON opportunities(umo) WHERE status='SENDING'")
             # Drafts are regenerated from current history at send time; remove any legacy persisted copies.
             db.execute("UPDATE opportunities SET draft='' WHERE draft!=''")
@@ -270,12 +271,14 @@ class MissStorage:
                 elif hasattr(expires, 'timestamp'):
                     expires = expires.timestamp()
                 db.execute('''INSERT INTO opportunities(opportunity_id,umo,plan_date,planned_at,expires_at,topic,
-                    rationale,draft,status,revision,created_at,updated_at,kind,source,generation,invalid_if)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    rationale,draft,status,revision,created_at,updated_at,kind,source,generation,invalid_if,
+                    topic_key,activity_key,care_key)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (str(item.get('opportunity_id') or self.new_id()), umo, plan_date, planned, float(expires),
                      str(item.get('topic') or '')[:300], str(item.get('rationale') or '')[:500],
                      '', 'PENDING', revision, now, now, str(item.get('kind') or 'daily'),
-                     str(item.get('source') or 'daily_plan'), current_generation, str(item.get('invalid_if') or '')[:200]))
+                     str(item.get('source') or 'daily_plan'), current_generation, str(item.get('invalid_if') or '')[:200],
+                     str(item.get('topic_key') or '')[:120], str(item.get('activity_key') or '')[:120], str(item.get('care_key') or '')[:120]))
         return {'revision': revision, 'replaced_count': int(replaceable), 'preserved_count': int(total_before - replaceable)} if return_details else revision
 
     def plan_revision(self, umo, plan_date):

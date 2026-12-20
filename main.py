@@ -34,7 +34,7 @@ def flatten_config(value):
                 out[key]=item
     walk(value); return out
 
-@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.13')
+@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.14')
 class MissStar(Star):
     def __init__(self,context:Context,config:dict):
         super().__init__(context); self.context=context; self.config=flatten_config(config or {})
@@ -133,6 +133,9 @@ class MissStar(Star):
         accounted_count=self.service._counted_opportunities(rows)
         has_plan=self.storage.has_plan(umo,plan_date)
         plan_state=self.storage.plan_state(umo,now,rows,retry)
+        plan_diagnostics=self.service.public_model_diagnostics(umo,'plan')
+        if plan_state=='SAVED' and plan_diagnostics.get('underfill_reason')=='duplicate_topic_filtered':
+            plan_state='SAVED_UNDERFILLED'
         public_contact['daily_sent']=self.storage.daily_usage(umo,plan_date)
         public_contact['frequency']=contact.get('frequency','均衡')
         pending_count=sum(1 for r in rows if r.get('status') in ('PENDING','PROCESSING') and r.get('planned_at',0)>time.time())
@@ -140,7 +143,7 @@ class MissStar(Star):
         public_retry={'next_retry_at':retry['next_retry'],'last_reason':retry['last_reason'],'attempts':retry['attempts']} if retry else None
         return json_response({'date':plan_date,'umo':self.storage.safe_hash(umo),'opportunities':rows,'contact':public_contact,
             'plan_state':plan_state,'retry':public_retry,'target_count':target_count,'accounted_count':accounted_count,'shortfall':shortfall,
-            'memory_degradation':self.service.memory_reasons.get(umo,'not_checked'),'memory_connection':self.service.public_memory_connection(umo),'weather_degradation':self.service.weather_reasons.get(umo,'not_checked'),'model_diagnostics':self.service.public_model_diagnostics(umo,'plan'),'adjustment_diagnostics':self.service.public_model_diagnostics(umo,'adjustment')})
+            'underfill_reason':plan_diagnostics.get('underfill_reason',''),'memory_degradation':self.service.memory_reasons.get(umo,'not_checked'),'memory_connection':self.service.public_memory_connection(umo),'weather_degradation':self.service.weather_reasons.get(umo,'not_checked'),'model_diagnostics':plan_diagnostics,'adjustment_diagnostics':self.service.public_model_diagnostics(umo,'adjustment')})
 
     async def api_preview(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)

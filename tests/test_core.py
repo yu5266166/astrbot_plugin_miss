@@ -547,6 +547,30 @@ class CoreTest(unittest.TestCase):
   self.assertEqual([x['topic'] for x in kept],['午间小憩关怀','晚间分享新歌'])
   self.assertEqual(deduplicate_opportunities([{'topic':'早晨问候'}],['早晨问候']),[])
 
+ def test_topic_deduplication_filters_activity_family_and_keeps_distinct_topics(self):
+  from astrbot_plugin_miss.core.service import deduplicate_opportunities
+  rows=[
+   {'topic':'午间小憩关怀','topic_key':'midday_rest','activity_key':'rest'},
+   {'topic':'午后放松一下','topic_key':'afternoon_break','activity_key':'rest'},
+   {'topic':'递上一杯温水','topic_key':'warm_water','activity_key':'hydration'},
+   {'topic':'提醒补水','topic_key':'water_break','activity_key':'hydration'},
+   {'topic':'分享一首新歌','topic_key':'new_song','activity_key':'music'},
+   {'topic':'聊聊最近读的书','topic_key':'reading','activity_key':'reading'},
+  ]
+  kept, dropped = deduplicate_opportunities(rows, return_stats=True)
+  self.assertEqual([x['topic'] for x in kept],['午间小憩关怀','递上一杯温水','分享一首新歌','聊聊最近读的书'])
+  self.assertEqual(dropped,2)
+
+ def test_topic_deduplication_respects_persisted_same_day_history(self):
+  from astrbot_plugin_miss.core.service import deduplicate_opportunities
+  reserved=[{'topic':'晚间分享新歌','topic_key':'song','activity_key':'music','status':'SENT_CONFIRMED'}]
+  kept, dropped = deduplicate_opportunities([
+   {'topic':'给你放首新歌','topic_key':'another_song','activity_key':'music'},
+   {'topic':'天气转凉提醒','topic_key':'cool_weather','activity_key':'weather'},
+  ], reserved, return_stats=True)
+  self.assertEqual([x['topic'] for x in kept],['天气转凉提醒'])
+  self.assertEqual(dropped,1)
+
  def test_revision_removes_only_superseded_unsent_rows(self):
   with tempfile.TemporaryDirectory() as d:
    s=MissStorage(Path(d)/'revision.db'); s.ensure_contact('u'); day='2026-12-17'; now=time.time()
