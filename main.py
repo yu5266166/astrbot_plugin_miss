@@ -1,4 +1,4 @@
-import asyncio, time
+import asyncio, re, time
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +34,7 @@ def flatten_config(value):
                 out[key]=item
     walk(value); return out
 
-@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.14')
+@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.15')
 class MissStar(Star):
     def __init__(self,context:Context,config:dict):
         super().__init__(context); self.context=context; self.config=flatten_config(config or {})
@@ -109,7 +109,7 @@ class MissStar(Star):
             'delivery_mode':'active' if self.config.get('auto_send',True) else 'preview_only',
             'jev_enabled':bool(self.config.get('jev_enabled',True)),
             'weather_city':self.config.get('weather_city','广州') or '广州',
-            'weather_status':next(iter(self.service.weather_reasons.values()),'等待天气请求'),
+            'weather_status':next(iter(self.service.weather_reasons.values()),'weather_pending'),
             'selected_umo':self.storage.safe_hash(selected_umo) if selected_umo else '',
             'memory_connection':selected_memory})
 
@@ -138,7 +138,7 @@ class MissStar(Star):
             plan_state='SAVED_UNDERFILLED'
         public_contact['daily_sent']=self.storage.daily_usage(umo,plan_date)
         public_contact['frequency']=contact.get('frequency','均衡')
-        pending_count=sum(1 for r in rows if r.get('status') in ('PENDING','PROCESSING') and r.get('planned_at',0)>time.time())
+        pending_count=sum(1 for r in rows if r.get('status')=='PENDING' and r.get('expires_at',0)>now.timestamp())
         shortfall=max(0,target_count-accounted_count-pending_count)
         public_retry={'next_retry_at':retry['next_retry'],'last_reason':retry['last_reason'],'attempts':retry['attempts']} if retry else None
         return json_response({'date':plan_date,'umo':self.storage.safe_hash(umo),'opportunities':rows,'contact':public_contact,
@@ -219,7 +219,12 @@ class MissStar(Star):
     async def api_audits(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
         umo=str(request.query.get('umo') or '')
-        return json_response(self.storage.audits(umo=umo or None))
+        rows = self.storage.audits(umo=umo or None)
+        for row in rows:
+            # Keep internal correlation IDs only in the local audit trail.
+            if not re.fullmatch(r'threshold_(?:not_)?met|underfilled_[0-9]+|scheduled|preview', row.get('ref') or ''):
+                row['ref'] = ''
+        return json_response(rows)
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
     async def on_private_message(self,event:AstrMessageEvent):
@@ -232,4 +237,11 @@ class MissStar(Star):
         if not event.is_admin() or not event.is_private_chat() or not self.service.allowed(target):
             yield event.plain_result('请在私聊中以管理员身份指定已加入白名单的目标 UMO。'); return
         result=await self.service.preview(target)
-        yield event.plain_result(f"计划预览：{result['status']} / {result['reason']} / {len(result.get('items',[]))} 个机会（未发送）")
+        note = {
+            'no_remaining_slots': '今日已无可排时段', 'model_returned_empty_plan': '暂无合适的安排',
+            'user_interrupted': '收到新消息，请重新预览', 'not_whitelisted': '联系人不可用',
+            'model_timeout': '模型超时', 'model_invalid_json': '模型返回格式异常',
+            'model_invalid_structure': '行程格式异常', 'model_empty_output': '模型未返回内容',
+            'provider_unavailable': '模型不可用', 'provider_resolution_failed': '无法获取会话模型',
+        }.get(result.get('reason'), '生成成功' if result.get('status') == 'PREVIEW' else '生成失败，请查看近期活动')
+        yield event.plain_result(f"计划预览：{note}，{len(result.get('items',[]))} 个机会（未发送）")

@@ -7,7 +7,7 @@ function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 function time(v){if(!v)return '—';return new Date(Number(v)*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
 function notice(text,bad=false){$('notice').textContent=text;$('notice').style.color=bad?'#d46e73':'#6b67dc'}
 function modeOptions(selected){return [['少聊','少聊 · 目标4次'],['均衡','均衡 · 目标7次'],['多聊','多聊 · 目标12次'],['超多聊','超多聊 · 目标30次']].map(([v,l])=>`<option value="${v}" ${selected===v?'selected':''}>${l}</option>`).join('')}
-async function loadStatus(){try{const selected=$('plan-contact')?.value||'';const d=await get('status',selected?{umo:selected}:{});$('autosend').textContent=d.auto_send?'已开启':'已关闭';$('enabled-tip').textContent=d.enabled?'插件运行中':'插件已停用';$('whitelist').textContent=`${d.whitelist_count} 位`;$('enabled-contacts').textContent=`${d.enabled_contacts} 位已启用`;$('today-plan').textContent=`${d.today_opportunities} 个`;$('today-sent').textContent=`今日已发送或结果未知 ${d.today_sent} 次 · 暂停 ${d.paused_contacts} 位`;$('weather-city').textContent=d.weather_city||'未配置';$('weather-state').textContent=d.weather_status?.startsWith('weather_')?reasonLabel(d.weather_status):(d.weather_status||'等待请求');$('state').textContent=d.enabled?'运行中':'已停用';const m=d.memory_connection||{};const memoryText=memoryStatus(m);$('memory-connection').textContent=memoryText;$('live-dot').style.background=d.enabled?'#35b98b':'#d77878'}catch{$('state').textContent='状态读取失败';$('memory-connection').textContent='记忆插件：状态读取失败';$('live-dot').style.background='#d77878'}}
+async function loadStatus(){try{const selected=$('plan-contact')?.value||'';const d=await get('status',selected?{umo:selected}:{});$('autosend').textContent=d.auto_send?'已开启':'已关闭';$('enabled-tip').textContent=d.enabled?'插件运行中':'插件已停用';$('whitelist').textContent=`${d.whitelist_count} 位`;$('enabled-contacts').textContent=`${d.enabled_contacts} 位已启用`;$('today-plan').textContent=`${d.today_opportunities} 个`;$('today-sent').textContent=`今日已发送或结果未知 ${d.today_sent} 次 · 暂停 ${d.paused_contacts} 位`;$('weather-city').textContent=d.weather_city||'未配置';$('weather-state').textContent=(d.weather_status?reasonLabel(d.weather_status):'等待请求');$('state').textContent=d.enabled?'运行中':'已停用';const m=d.memory_connection||{};const memoryText=memoryStatus(m);$('memory-connection').textContent=memoryText;$('live-dot').style.background=d.enabled?'#35b98b':'#d77878'}catch{$('state').textContent='状态读取失败';$('memory-connection').textContent='记忆插件：状态读取失败';$('live-dot').style.background='#d77878'}}
 function renderPlanContacts(){$('memory-result').textContent='';const el=$('plan-contact');const selected=el.value;el.innerHTML=contacts.length?contacts.map(c=>`<option value="${esc(c.umo)}">${esc(c.display_name||c.masked_id)} · ${esc(c.platform)} ${c.enabled?'':'（已暂停）'}</option>`).join(''):'<option value="">请先添加私聊联系人</option>';if(contacts.some(c=>c.umo===selected))el.value=selected}
 function renderContacts(){const list=$('contact-list');$('contact-total').textContent=`${contacts.length} 位`;renderPlanContacts();if(!contacts.length){list.innerHTML='<div class="empty">还没有添加联系人。选择上方的私聊会话开始设置；群聊不会出现在这里。</div>';return}list.innerHTML=contacts.map((c,i)=>`<div class="contact-card" data-index="${i}"><div class="contact-main"><div class="row"><input class="contact-name-input" value="${esc(c.display_name)}" maxlength="40" aria-label="专属称呼"><select class="contact-frequency" aria-label="每日联系频率">${modeOptions(c.frequency)}</select></div><div class="contact-meta">${esc(c.platform)} · ID ${esc(c.masked_id)} · 精确绑定私聊会话 ${c.enabled?'':'· 当前暂停'}</div></div><div class="contact-actions"><button class="small-button save-contact">保存</button><button class="small-button toggle-contact">${c.enabled?'暂停':'启用'}</button><button class="small-button danger remove-contact">移除</button></div></div>`).join('');list.querySelectorAll('.contact-card').forEach(card=>{const c=contacts[Number(card.dataset.index)];card.querySelector('.save-contact').onclick=async()=>{try{await post('contact',{umo:c.umo,display_name:card.querySelector('.contact-name-input').value.trim(),frequency:card.querySelector('.contact-frequency').value});notice('联系人称呼与频率已保存。');await refreshContacts()}catch(e){notice(e.message||'保存失败',true)}};card.querySelector('.toggle-contact').onclick=async()=>{try{await post('contact',{umo:c.umo,enabled:!c.enabled});await refreshContacts();notice(c.enabled?'该联系人已暂停':'该联系人已重新启用')}catch(e){notice(e.message||'操作失败',true)}};card.querySelector('.remove-contact').onclick=async()=>{if(!confirm(`确定移除“${c.display_name||c.masked_id}”？移除后不会再向此私聊发送主动消息。`))return;try{await post('contacts/remove',{umo:c.umo});await refreshContacts();notice('联系人已移除')}catch(e){notice(e.message||'移除失败',true)}}})}
 async function refreshContacts(){contacts=await get('contacts');renderContacts();await loadStatus()}
@@ -17,13 +17,13 @@ async function loadPlan(preview=false){
  const umo=$('plan-contact').value;if(!umo){notice('请先选择或添加一个陪伴联系人。',true);return}
  currentPreviewToken='';$('apply-preview').hidden=true;notice(preview?'正在生成新的陪伴行程…':'正在读取已保存的正式行程…');
  try{
-  const d=preview?await post('preview',{umo}):await get('plan',{umo});if(d.error)throw Error(d.error==='not_whitelisted'?'该联系人当前不在白名单中。':d.error);
+  const d=preview?await post('preview',{umo}):await get('plan',{umo});if(d.error)throw Error(reasonLabel(d.error));
   const rows=d.items||d.opportunities||[];
   if(preview&&d.status==='MODEL_ERROR'){ $('plan-date').textContent='预览生成失败 · '+friendlyReason(d.reason);$('plan-count').textContent='未生成';$('timeline').className='timeline empty';$('timeline').textContent='模型预览失败：'+friendlyReason(d.reason)+'。此次未修改正式行程、未发送，也未写入聊天历史。';notice('诊断结果：'+friendlyReason(d.reason),true);return }
   $('plan-date').textContent=preview?(d.reason==='no_remaining_slots'?'今日目标已完成或无剩余时段':'新行程预览（尚未应用）'):(d.date||'')+' · '+planStateLabel(d.plan_state,d.retry);
   $('plan-count').textContent=preview?('预览 '+rows.length+' / 目标剩余 '+Number(d.requested_count||0)+' · 可用时段 '+Number(d.available_slots??rows.length)+(d.shortfall?' · 尚缺 '+d.shortfall:'')):('已排 '+rows.length+' · 目标 '+Number(d.target_count||0));
   $('timeline').className='timeline'+(rows.length?'':' empty');
-  $('timeline').innerHTML=rows.length?rows.map(x=>{const rationale=x.rationale||'旧计划无详细场景记录';const state=preview?'新方案 · 未保存':(statusLabel(x.status))+(x.reason?' · '+reasonLabel(x.reason):'');let html='<div class="timeline-item"><time>'+esc(time(x.planned_at))+'</time><div><div class="topic">'+esc(x.topic||'轻量陪伴机会')+'</div><div class="reason">角色场景与关怀思路：'+esc(rationale)+'</div><div class="status">计划状态：'+esc(state)+'</div>';if(preview&&x.draft)html+='<div class="status">仅供预览的文案：'+esc(x.draft)+'</div>';return html+'</div></div>'}).join(''):emptyPlanMessage(preview,d);
+  $('timeline').innerHTML=rows.length?rows.map(x=>{const rationale=x.rationale||'旧计划无详细场景记录';const state=preview?'新方案 · 未保存':(statusLabel(x.status))+(x.reason?' · '+reasonLabel(x.reason):'')+(x.status==='PENDING'&&x.next_evaluation_at?' · 预计 '+time(x.next_evaluation_at)+' 再评估':'');let html='<div class="timeline-item"><time>'+esc(time(x.planned_at))+'</time><div><div class="topic">'+esc(x.topic||'轻量陪伴机会')+'</div><div class="reason">角色场景与关怀思路：'+esc(rationale)+'</div><div class="status">计划状态：'+esc(state)+'</div>';if(preview&&x.draft)html+='<div class="status">仅供预览的文案：'+esc(x.draft)+'</div>';return html+'</div></div>'}).join(''):emptyPlanMessage(preview,d);
   const c=d.contact||{};$('contact-state').innerHTML='<span>每日规划目标 <b>'+esc(c.frequency||'—')+' · '+Number(d.target_count||0)+' 次</b></span><span>今日已发送或未知 <b>'+Number(c.daily_sent||0)+' 次</b></span><span>已计入目标 <b>'+Number(d.accounted_count||0)+' 次</b></span><span>计划缺口 <b>'+Number(d.shortfall||0)+' 次</b></span><span>连续未回复 <b>'+Number(c.unanswered||0)+' 次</b></span><span>联系人状态 <b>'+(c.enabled===false?'已暂停':'启用中')+'</b></span><span>记忆 <b>'+esc(reasonLabel(d.memory_degradation||'not_checked'))+'</b></span><span>天气 <b>'+esc(reasonLabel(d.weather_degradation||'not_checked'))+'</b></span>';
   if(preview&&d.preview_token&&rows.length){currentPreviewToken=d.preview_token;currentPreviewReplaceable=Number(d.replaceable_count||0);currentPreviewPreserved=Number(d.preserved_count||0);$('apply-preview').hidden=false;notice('预览已生成：'+rows.length+' 个机会；将替换 '+currentPreviewReplaceable+' 条未来待处理行程，保留 '+currentPreviewPreserved+' 条其他记录。确认后生效。')}else notice(preview?'当前没有可替换的新行程；正式计划未改变。':'已读取正式行程；未调用模型。');
  }catch(e){notice(e.message||'读取失败',true)}
@@ -52,21 +52,234 @@ async function checkMemory(){
  }catch{if(umo===$('plan-contact').value)output.textContent='检测失败，请检查联系人是否已启用及页面连接。'}
  finally{button.disabled=false}
 }
-function statusLabel(v){return ({PENDING:'待评估',PROCESSING:'正在评估',CANCELLED:'已取消',EXPIRED:'已过期',SKIPPED_RULE:'规则跳过',MODEL_ERROR:'模型异常',SEND_FAILED:'发送失败',DELIVERY_UNKNOWN:'投递结果未知',SENT_CONFIRMED:'已确认送达',SENDING:'发送中',ACTIVE:'进行中',SAVED:'已保存',EMPTY:'空计划',FAILED:'失败',SAVED_EMPTY:'已生成空计划',RETRY_WAIT:'等待重试',RETRY_DUE:'已到重试时间',RETRY_EXHAUSTED:'今日停止重试',NO_REMAINING_SLOTS:'今日无剩余时段',NOT_GENERATED:'尚未生成',SCORED:'已完成判断',DEGRADED:'已降级',SKIPPED:'已跳过',APPLIED:'已应用',REJECTED:'未应用',PREVIEW:'预览中',MODEL_ERROR:'模型异常',DELIVERED:'已送达',SUCCESS:'成功',RECEIVED:'已接收',REMOVED:'已移除',MODEL_ERROR:'模型异常',RULE_SKIP:'规则跳过'})[v]|| (typeof v==='string'&&v.trim()?`未分类状态：${v.trim().slice(0,32)}`:'状态未提供')}
-function stageLabel(v){return ({scheduler:'后台调度',plan:'计划',send:'投递',delivery:'主动消息',adjustment:'计划调整',memory:'记忆',weather:'天气',jev:'JEV判断',preview:'计划预览',history:'历史回写',preview_apply:'预览应用'})[v]||'其他记录'}
-function reasonLabel(v){if(v==='not_checked')return '尚未检查';if(v==='weather_mocked')return '天气服务暂不可用，已跳过';if(typeof v==='string'&&v.includes(';'))return v.split(';').map(x=>reasonLabel(x)).join('；');if(typeof v==='string'&&v.startsWith('score_'))return 'JEV判断分值 '+v.slice(6);if(typeof v==='string'&&v.startsWith('jev_threshold_underfilled_'))return '已更新计划，尚缺 '+v.slice('jev_threshold_underfilled_'.length)+' 个机会';return ({no_remaining_slots:'当天无剩余时段',model_returned_empty_plan:'模型建议暂不安排',daily_plan_generated:'已生成当天计划',plan_revised:'已被新计划替换',user_message:'用户已发来消息，本次联系已取消',already_addressed:'事项已在近期对话中回应',unilateral_outreach_limit:'已达到单向主动联系上限',user_interrupted:'用户新消息已打断',user_interrupted_during_generation:'生成期间收到用户新消息',user_interrupted_during_adjustment:'调整期间收到用户新消息',sent_confirmed:'确认送达',platform_message_id:'平台已返回消息编号',delivery_unknown:'投递结果未知',platform_receipt_unavailable:'平台未提供明确回执',platform_explicit_failure:'平台明确拒绝发送',platform_timeout:'平台请求超时，结果未知',model_timeout:'模型响应超时',model_timeout_retry_scheduled:'模型超时，等待重试',model_timeout_attempts_3:'模型响应超时，已尝试 3 次',model_timeout_retry_expired:'模型超时且重试时机已过期',model_invalid_json:'模型输出格式异常',model_invalid_structure:'模型计划结构异常',model_empty_output:'模型返回空内容',model_error:'模型生成异常',model_skip:'模型判断暂不发送',provider_unavailable:'当前会话模型不可用',provider_resolution_failed:'读取当前会话模型失败',daily_target_reached:'今日安排已达到目标，无需调整',no_future_slots:'当天没有剩余联系时段，无需调整',model_returned_no_future_opportunities:'模型未提出后续机会',threshold_met:'达到调整阈值，进入行程调整',threshold_not_met:'未达到调整阈值，无需调整',jev_below_threshold:'未达到 JEV 调整阈值，无需调整',plan_revised:'已根据近期对话更新计划',plan_adjustment_error:'调整失败，未记录具体原因',contact_options_changed:'联系人频率或时区已变化，旧行程已取消并重建',history_write_failed:'正式聊天记录写入失败',admin_confirmed_replacement:'管理员确认替换行程',plan_changed_after_preview:'预览期间计划已变化',user_message_after_preview:'预览后收到用户新消息',preview_expired:'预览已过期',preview_expired_or_invalid:'预览已过期或无效',not_whitelisted:'联系人不在白名单中',quiet_hours:'当前为免打扰时段',memory_disabled:'记忆插件未启用',memory_plugin_unavailable:'记忆插件不可用',livingmemory_grant_missing:'LivingMemory未配置会话授权',livingmemory_not_authorized:'未授权LivingMemory，使用默认记忆插件',livingmemory_permission_denied:'LivingMemory 拒绝读取，请核对后台授权、会话和人格',livingmemory_timeout:'LivingMemory读取超时',memory_permission_denied:'MemoryCompanion拒绝本次读取',memory_timeout:'记忆读取超时',model_call_error:'模型服务调用失败',jev_timeout:'JEV判断超时',jev_http_429:'JEV服务限流',jev_auth_failed:'JEV鉴权失败',jev_invalid_response:'JEV返回格式异常',service_unavailable:'插件服务暂不可用',no_future_opportunities:'没有剩余行程机会',preview_slots_expired:'预览机会已过期',platform_not_supported:'当前平台不支持此发送方式',delivery_exception:'平台发送异常，结果未知',duplicate_text:'文案与近期内容重复',no_topic:'没有可靠话题',gate_blocked:'发送安全条件未通过',already_paused:'联系人当前已暂停',minimum_interval:'尚未达到最短联系间隔',daily_limit:'已达到每日联系上限',min_interval:'尚未达到最短联系间隔',model_timeout_retry_scheduled:'模型超时，已安排重试',model_timeout_attempts_3:'模型响应超时，已尝试 3 次',model_timeout_retry_expired:'模型响应超时，重试机会已过期',restart_during_evaluation:'服务重启时评估中断',expired:'行程已过期',model_invalid_decision:'模型返回了无法识别的发送判断',recent_interaction:'近期已有互动',recently_messaged:'刚刚已经联系过',recent_assistant_message:'刚刚已有机器人回复',recent_message_unanswered:'上一条主动消息尚未得到回应',recent_interaction_status:'近期互动状态不适合再次联系',recent_interaction_sufficient:'近期互动已足够',too_recent_interaction:'互动时间太近',too_frequent_contact:'联系过于频繁',too_frequent_and_commuting:'联系过于频繁，且当前话题不合适',too_frequent_and_recent:'联系过于频繁且刚刚互动过',too_frequent_or_unanswered:'联系过于频繁或仍未得到回应',too_frequent_unreplied:'联系过于频繁且未获回应',too_frequent_unresponded:'联系过于频繁且未获回应',RECENT_MESSAGING:'近期刚联系过',redundant_topic:'话题重复',irrelevant_user_identity:'与当前联系人无关',not_mr_yu:'没有可靠的联系人依据',recent_disengagement:'近期对话显示暂不适合继续联系',
- adjustment_context_changed:'日期或联系人状态已变化',plan_adjustment_no_future_slots:'没有可调整的未来时段',
- livingmemory_mapping_required:'多联系人需分别配置 LivingMemory 授权',livingmemory_invalid_mapping:'LivingMemory 授权格式错误',
- livingmemory_ok:'已连接 LivingMemory',livingmemory_service_unavailable:'LivingMemory 服务未就绪',livingmemory_unavailable:'LivingMemory 读取异常',livingmemory_invalid_response:'LivingMemory 响应格式异常',
- memorycompanion_ok:'已连接我会牢牢记得你',memorycompanion_fallback:'已回退到我会牢牢记得你',memory_plugin_disabled:'默认记忆插件未启用',memory_bridge_disabled:'私聊记忆接口未开启',memory_bridge_error:'默认记忆读取失败',memory_bridge_unavailable:'默认记忆接口不可用',memory_identity_unavailable:'请先进行一次私聊以获取身份',memory_persona_unavailable:'未取得当前人格',memory_scope_denied:'仅支持已授权私聊',memory_ok:'记忆读取成功',
- weather_not_configured:'未配置城市',weather_cached:'已使用缓存',weather_ok:'已更新',weather_city_not_found:'未找到城市',weather_timeout:'天气查询超时',weather_error:'天气查询失败',weather_unavailable:'天气服务不可用',
- recent_interaction_active:'最近刚互动过，暂不重复联系',already_replied:'该话题已经回复过',already_sent:'该主题已经主动发送过',recent_active_chat:'最近正在聊天，暂不插话',recent_active_chat_and_duplicate_topic:'最近仍在聊天，且话题与近期内容重复，暂不发送',too_soon_and_context_mismatch:'间隔太短且话题不匹配',recent_interaction_ongoing:'近期对话仍在继续',adjustment_model_timeout:'计划调整模型超时',adjustment_model_empty_output:'计划调整模型返回空内容',adjustment_model_invalid_json:'计划调整模型输出不是有效 JSON',adjustment_model_invalid_structure:'计划调整模型输出结构异常',adjustment_model_call_error:'计划调整模型调用失败',restart_during_evaluation:'服务重启时评估中断',contact_tick_error:'该联系人本轮调度异常',evaluation_interrupted:'行程评估意外中断',auto_send_disabled:'主动消息开关已关闭',contact_removed:'联系人已移除',contact_options_changed:'联系人设置变化，旧行程已取消',evaluation_interrupted:'行程评估意外中断',delivery_in_progress:'已有消息正在投递',not_whitelisted:'联系人未启用或不在白名单',plan_revision_conflict:'计划已被更新，取消本次调整',user_interrupted_after_preview:'预览后收到新消息，需重新生成'})[v]|| (typeof v==='string'&&v.trim()?`原因码：${v.trim().slice(0,48)}`:'原因未提供')}
-const _originalReasonLabel=reasonLabel;
-reasonLabel=function(v){return _duplicateReasonLabels[v]||_originalReasonLabel(v)};
-function planStateLabel(state,retry){if(state==='SAVED')return '计划已保存';if(state==='SAVED_EMPTY')return '已生成空计划';if(state==='RETRY_WAIT')return `生成失败 · ${friendlyReason(retry?.last_reason)} · 下次重试 ${time(retry?.next_retry_at)}`;if(state==='RETRY_DUE')return '生成失败 · 已到重试时间';if(state==='RETRY_EXHAUSTED')return '今日重试已结束';if(state==='NO_REMAINING_SLOTS')return '今日无剩余时段';return state==='NOT_GENERATED'?'尚未生成计划':statusLabel(state)}
+function statusLabel(v){return ({PENDING:'待评估',PROCESSING:'正在评估',CANCELLED:'已取消',EXPIRED:'已过期',SKIPPED_RULE:'规则跳过',MODEL_ERROR:'模型异常',SEND_FAILED:'发送失败',DELIVERY_UNKNOWN:'投递结果未知',SENT_CONFIRMED:'已确认送达',SENDING:'发送中',ACTIVE:'进行中',SAVED:'已保存',EMPTY:'空计划',FAILED:'失败',SAVED_EMPTY:'已生成空计划',RETRY_WAIT:'等待重试',RETRY_DUE:'已到重试时间',RETRY_EXHAUSTED:'今日停止重试',NO_REMAINING_SLOTS:'今日无剩余时段',NOT_GENERATED:'尚未生成',SCORED:'已完成判断',DEGRADED:'已降级',SKIP:'已跳过',SKIPPED:'已跳过',APPLIED:'已应用',REJECTED:'未应用',PREVIEW:'预览中',DELIVERED:'已送达',SUCCESS:'成功',RECEIVED:'已接收',REMOVED:'已移除',RULE_SKIP:'规则跳过'})[v]|| '状态待确认'}
+function stageLabel(v){return ({inbound:'私聊消息',contact:'联系人',plan_cleanup:'行程清理',scheduler:'后台调度',plan:'计划',send:'投递',delivery:'主动消息',adjustment:'计划调整',memory:'记忆',weather:'天气',jev:'JEV判断',preview:'计划预览',history:'历史回写',preview_apply:'预览应用'})[v]||'其他记录'}
+const reasonLabels = {
+  "no_remaining_slots": "当天无剩余时段",
+  "model_returned_empty_plan": "模型建议暂不安排",
+  "daily_plan_generated": "已生成当天计划",
+  "plan_revised": "已根据对话调整计划",
+  "user_message": "收到用户新消息",
+  "already_addressed": "事项已在近期对话中回应",
+  "unilateral_outreach_limit": "已达到单向主动联系上限",
+  "user_interrupted": "用户新消息已打断",
+  "user_interrupted_during_generation": "生成期间收到用户新消息",
+  "user_interrupted_during_adjustment": "调整期间收到用户新消息",
+  "sent_confirmed": "确认送达",
+  "platform_message_id": "平台已返回消息编号",
+  "delivery_unknown": "投递结果未知",
+  "platform_receipt_unavailable": "平台未提供明确回执",
+  "platform_explicit_failure": "平台明确拒绝发送",
+  "platform_timeout": "平台请求超时，结果未知",
+  "model_timeout": "模型响应超时",
+  "model_timeout_retry_scheduled": "模型超时，已安排重试",
+  "model_timeout_attempts_3": "评估已尝试 3 次，最终超时",
+  "model_timeout_retry_expired": "模型响应超时，重试机会已过期",
+  "model_invalid_json": "模型返回格式异常",
+  "model_invalid_structure": "模型计划结构异常",
+  "model_empty_output": "模型返回空内容",
+  "model_error": "模型生成异常",
+  "model_skip": "模型未找到合适的联系时机",
+  "provider_unavailable": "当前会话模型不可用",
+  "provider_resolution_failed": "读取当前会话模型失败",
+  "daily_target_reached": "今日安排已达到目标，无需调整",
+  "no_future_slots": "当天没有剩余联系时段，无需调整",
+  "model_returned_no_future_opportunities": "模型未提出后续机会",
+  "threshold_met": "达到调整阈值，进入行程调整",
+  "threshold_not_met": "未达到调整阈值，无需调整",
+  "jev_below_threshold": "未达到 JEV 调整阈值，无需调整",
+  "plan_adjustment_error": "调整失败，未记录具体原因",
+  "contact_options_changed": "联系人设置变化，旧行程已取消",
+  "history_write_failed": "正式聊天记录写入失败",
+  "admin_confirmed_replacement": "管理员确认替换行程",
+  "plan_changed_after_preview": "预览期间计划已变化",
+  "user_message_after_preview": "预览后收到用户新消息",
+  "preview_expired": "预览已过期",
+  "preview_expired_or_invalid": "预览已过期或无效",
+  "not_whitelisted": "联系人未启用或不在白名单",
+  "quiet_hours": "当前为免打扰时段",
+  "memory_disabled": "记忆插件未启用",
+  "memory_plugin_unavailable": "记忆插件不可用",
+  "livingmemory_grant_missing": "LivingMemory未配置会话授权",
+  "livingmemory_not_authorized": "未授权LivingMemory，使用默认记忆插件",
+  "livingmemory_permission_denied": "LivingMemory 拒绝读取，请核对后台授权、会话和人格",
+  "livingmemory_timeout": "LivingMemory读取超时",
+  "memory_permission_denied": "MemoryCompanion拒绝本次读取",
+  "memory_timeout": "记忆读取超时",
+  "model_call_error": "模型服务调用失败",
+  "jev_timeout": "JEV判断超时",
+  "jev_http_429": "JEV服务限流",
+  "jev_auth_failed": "JEV鉴权失败",
+  "jev_invalid_response": "JEV返回格式异常",
+  "service_unavailable": "插件服务暂不可用",
+  "no_future_opportunities": "没有剩余行程机会",
+  "preview_slots_expired": "预览机会已过期",
+  "platform_not_supported": "当前平台不支持此发送方式",
+  "delivery_exception": "平台发送异常，结果未知",
+  "duplicate_text": "文案与近期内容重复",
+  "no_topic": "暂无合适的新话题",
+  "gate_blocked": "发送安全条件未通过",
+  "already_paused": "联系人当前已暂停",
+  "minimum_interval": "尚未达到最短联系间隔",
+  "daily_limit": "已达到每日联系上限",
+  "min_interval": "尚未达到最短联系间隔",
+  "restart_during_evaluation": "服务重启时评估中断",
+  "expired": "行程已过期",
+  "model_invalid_decision": "模型返回了无法识别的发送判断",
+  "recent_interaction": "近期已有互动",
+  "recently_messaged": "刚刚已经联系过",
+  "recent_assistant_message": "刚刚已有机器人回复",
+  "recent_message_unanswered": "上一条主动消息尚未得到回应",
+  "recent_interaction_status": "近期互动状态不适合再次联系",
+  "recent_interaction_sufficient": "近期互动已足够",
+  "too_recent_interaction": "互动时间太近",
+  "too_frequent_contact": "联系过于频繁",
+  "too_frequent_and_commuting": "联系过于频繁，且当前话题不合适",
+  "too_frequent_and_recent": "联系过于频繁且刚刚互动过",
+  "too_frequent_or_unanswered": "联系过于频繁或仍未得到回应",
+  "too_frequent_unreplied": "联系过于频繁且未获回应",
+  "too_frequent_unresponded": "联系过于频繁且未获回应",
+  "recent_messaging": "近期刚联系过",
+  "redundant_topic": "话题重复",
+  "irrelevant_user_identity": "与当前联系人无关",
+  "not_mr_yu": "联系人身份不匹配",
+  "recent_disengagement": "近期对话显示暂不适合继续联系",
+  "adjustment_context_changed": "日期或联系人状态已变化",
+  "plan_adjustment_no_future_slots": "没有可调整的未来时段",
+  "livingmemory_mapping_required": "多联系人需分别配置 LivingMemory 授权",
+  "livingmemory_invalid_mapping": "LivingMemory 授权格式错误",
+  "livingmemory_ok": "已连接 LivingMemory",
+  "livingmemory_service_unavailable": "LivingMemory 服务未就绪",
+  "livingmemory_unavailable": "LivingMemory 读取异常",
+  "livingmemory_invalid_response": "LivingMemory 响应格式异常",
+  "memorycompanion_ok": "已连接我会牢牢记得你",
+  "memorycompanion_fallback": "已回退到我会牢牢记得你",
+  "memory_plugin_disabled": "默认记忆插件未启用",
+  "memory_bridge_disabled": "私聊记忆接口未开启",
+  "memory_bridge_error": "默认记忆读取失败",
+  "memory_bridge_unavailable": "默认记忆接口不可用",
+  "memory_identity_unavailable": "请先进行一次私聊以获取身份",
+  "memory_persona_unavailable": "未取得当前人格",
+  "memory_scope_denied": "仅支持已授权私聊",
+  "memory_ok": "记忆读取成功",
+  "weather_not_configured": "未配置城市",
+  "weather_cached": "已使用缓存",
+  "weather_ok": "已更新",
+  "weather_city_not_found": "未找到城市",
+  "weather_timeout": "天气查询超时",
+  "weather_error": "天气查询失败",
+  "weather_unavailable": "天气服务不可用",
+  "recent_interaction_active": "最近刚互动过，暂不重复联系",
+  "already_replied": "该话题已经回复过",
+  "already_sent": "该主题已经主动发送过",
+  "recent_active_chat": "模型判断仍在聊天",
+  "recent_active_chat_and_duplicate_topic": "近期聊过，话题重复",
+  "too_soon_and_context_mismatch": "间隔太短且话题不匹配",
+  "recent_interaction_ongoing": "近期对话仍在继续",
+  "adjustment_model_timeout": "计划调整模型超时",
+  "adjustment_model_empty_output": "计划调整模型返回空内容",
+  "adjustment_model_invalid_json": "调整模型返回格式异常",
+  "adjustment_model_invalid_structure": "计划调整模型输出结构异常",
+  "adjustment_model_call_error": "计划调整模型调用失败",
+  "contact_tick_error": "该联系人本轮调度异常",
+  "evaluation_interrupted": "行程评估意外中断",
+  "auto_send_disabled": "主动消息开关已关闭",
+  "contact_removed": "联系人已移除",
+  "delivery_in_progress": "已有消息正在投递",
+  "plan_revision_conflict": "计划已被更新，取消本次调整",
+  "user_interrupted_after_preview": "预览后收到新消息，需重新生成",
+  "not_checked": "尚未检查",
+  "weather_pending": "等待天气请求",
+  "weather_mocked": "天气服务暂不可用",
+  "scheduled": "自动生成",
+  "preview": "手动预览",
+  "generated": "行程已生成",
+  "underfilled_duplicate_topics": "未排满：可用内容与当天已有主题重复",
+  "duplicate_topic_filtered": "已过滤重复主题",
+  "duplicate_pending_topic": "已移除重复安排",
+  "duplicate_care_topic": "已关心过同一件事",
+  "duplicate_topic": "话题已聊过",
+  "recent_chat_and_duplicate_topic": "近期聊过，话题重复",
+  "recent_user_chat_and_duplicate_topic": "近期聊过，话题重复",
+  "recent_chat_topic_already_covered": "近期已聊过该话题",
+  "already_addressed_recent_topic": "近期已回应过此事",
+  "avoid_disturbing_unresponsive_user": "模型判断对方还没回复",
+  "avoid_disturbing_repeated_unanswered": "模型判断多次未获回复",
+  "awaiting_reply": "等待对方回复",
+  "awaiting_user_reply": "等待对方回复",
+  "unreplied_streak": "连续未获回复",
+  "unreplied_recent_message": "上条消息尚未回复",
+  "unanswered_proactive_message": "上次主动联系尚未获回复",
+  "recent_unreplied_proactive": "上次主动联系尚未获回复",
+  "recent_proactive_unreplied": "上次主动联系尚未获回复",
+  "recent_unreplied_same_topic": "同一话题尚未获回复",
+  "unanswered_last_message_and_topic_repeated": "上条未回复，话题重复",
+  "unanswered_proactive_and_redundant_topic": "主动消息未获回复，话题重复",
+  "unresponsive_user_and_topic_repetitive": "暂未获回复，话题重复",
+  "unanswered_messages_do_not_disturb": "暂未获回复，避免打扰",
+  "do_not_disturb_unreplied": "暂未获回复，避免打扰",
+  "context_conflict_together": "场景与对话不符",
+  "in_progress_event": "对方的事情还没结束",
+  "jev_http_error": "JEV 请求失败",
+  "jev_server_error": "JEV 服务异常",
+  "jev_threshold_reached": "已达到调整阈值",
+  "jev_not_configured": "尚未配置 JEV",
+  "jev_invalid_endpoint": "JEV 服务地址无效",
+  "jev_rate_limited": "JEV 请求过于频繁",
+  "chat_wait": "刚收到消息，稍后再评估",
+  "recent_chat": "仍在聊天，暂不插话",
+  "quiet_request": "对方希望暂时安静",
+  "unanswered_limit": "已达连续未回复上限",
+  "user_busy": "对方正在忙",
+  "resolved": "事项已解决",
+  "context_mismatch": "话题与当前对话不符",
+  "unsafe_context": "当前情境不适合联系",
+  "service_stopped": "服务已停止",
+  "platform_transport_uncertain": "发送中断，无法确认投递",
+  "restart_during_send": "发送时重启，结果未知",
+  "plan_date_changed": "已跨日，请重新生成",
+  "candidate_not_processing": "行程已停止评估",
+  "candidate_not_pending": "行程已不再待处理",
+  "contact_missing": "未找到联系人",
+  "memory_unavailable": "记忆服务不可用",
+  "adjustment_provider_unavailable": "调整模型不可用",
+  "adjustment_provider_resolution_failed": "无法获取调整模型",
+  "model_invalid_response": "模型返回异常",
+  "contact_disabled": "联系人已暂停",
+  "preview_not_found": "未找到预览",
+  "no_recent_message": "暂无近期消息",
+  "identical_message": "与近期消息相同",
+  "authentication_required": "请先登录管理后台"
+};
+function reasonLabel(value){
+ const code=String(value??'').trim().toLowerCase();
+ if(!code)return '未提供原因';
+ if(code.includes(';'))return code.split(';').filter(Boolean).map(reasonLabel).join('；');
+ if(Object.prototype.hasOwnProperty.call(reasonLabels,code))return reasonLabels[code];
+ if(/^score_[01](?:\.\d{1,4})?$/.test(code))return 'JEV 判断分值 '+code.slice(6);
+ if(/^jev_threshold_underfilled_\d+$/.test(code))return '已更新计划，尚缺 '+code.split('_').pop()+' 个机会';
+ // Future model variants: never render arbitrary text, private identifiers or raw codes.
+ if(/quiet_request|requested_silence|do_not_contact/.test(code))return '对方希望暂时安静';
+ const repeated=/duplicat|redundan|repetit|repeat|already_covered|same_topic/.test(code);
+ const waiting=/unrepli|unanswer|unrespons|awaiting_reply|no_reply/.test(code);
+ const chatting=/recent.*(chat|messag|interact)|active_chat|ongoing_conversation/.test(code);
+ if(repeated)return waiting?'暂未获回复，话题重复':chatting?'近期聊过，话题重复':'话题或表达重复';
+ if(waiting)return '暂未获回复，避免打扰';
+ if(chatting)return '近期已有互动';
+ if(/busy|disturb|sleep|quiet/.test(code))return '当前不宜打扰';
+ if(/too_soon|frequent|interval|cooldown/.test(code))return '距离上次联系太近';
+ if(/context|mismatch/.test(code))return '话题与当前对话不符';
+ if(/timeout/.test(code))return '请求超时';
+ return '未提供具体说明';
+}
+function auditDetail(row){
+ const ref=String(row.ref||'');
+ const reason=reasonLabel(row.reason);
+ if(['threshold_met','threshold_not_met','scheduled','preview'].includes(ref))return reason+' · '+reasonLabel(ref);
+ if(/^underfilled_\d+$/.test(ref))return reason+' · 尚缺 '+ref.slice(12)+' 个机会';
+ return reason;
+}
+function planStateLabel(state,retry){if(state==='SAVED_UNDERFILLED')return '计划已保存 · '+reasonLabel('underfilled_duplicate_topics');if(state==='SAVED')return '计划已保存';if(state==='SAVED_EMPTY')return '已生成空计划';if(state==='RETRY_WAIT')return `生成失败 · ${friendlyReason(retry?.last_reason)} · 下次重试 ${time(retry?.next_retry_at)}`;if(state==='RETRY_DUE')return '生成失败 · 已到重试时间';if(state==='RETRY_EXHAUSTED')return '今日重试已结束';if(state==='NO_REMAINING_SLOTS')return '今日无剩余时段';return state==='NOT_GENERATED'?'尚未生成计划':statusLabel(state)}
 function emptyPlanMessage(preview,d){if(preview){if(d.reason==='no_remaining_slots')return '今天已无剩余联系时段；未调用模型。';if(d.reason==='model_returned_empty_plan')return '模型调用及格式解析成功，但模型判断今天无需安排联系机会。';return '预览成功，但没有生成联系机会；预览不会保存。'}if(d.plan_state==='SAVED_EMPTY')return '计划已成功生成，但没有安排主动联系机会。';if(d.plan_state==='RETRY_WAIT')return `计划尚未生成；最近原因：${friendlyReason(d.retry?.last_reason)}。下次重试：${time(d.retry?.next_retry_at)}。`;if(d.plan_state==='RETRY_DUE')return '计划生成失败，系统已到重试时间；请稍候刷新查看。';if(d.plan_state==='RETRY_EXHAUSTED')return '今天已到计划重试截止时间；不会再重试，也不会补发错过时段。';if(d.plan_state==='NO_REMAINING_SLOTS')return '今天已没有可联系时段，不再补建或补发。';if(d.plan_state==='NOT_GENERATED')return '今天的正式计划尚未生成。';return '当前没有可展示的计划机会。'}
-async function loadAudits(){try{const rows=await get('audits');$('audits').className='audit-list';$('audits').innerHTML=rows.length?rows.slice(0,10).map(x=>`<div class="audit"><time>${esc(time(x.at))}</time><span>${esc(stageLabel(x.stage))} · ${esc(statusLabel(x.status))}</span><strong>${esc(reasonLabel(x.reason))}</strong>${x.ref?`<small>${esc(reasonLabel(x.ref))}</small>`:''}</div>`).join(''):'<div class="empty">暂时没有需要关注的活动记录。</div>'}catch{$('audits').textContent='暂时无法读取活动记录。'}}
+async function loadAudits(){try{const rows=await get('audits');$('audits').className='audit-list';$('audits').innerHTML=rows.length?rows.slice(0,10).map(x=>`<div class="audit"><time>${esc(time(x.at))}</time><span>${esc(stageLabel(x.stage))} · ${esc(statusLabel(x.status))}</span><strong>${esc(auditDetail(x))}</strong></div>`).join(''):'<div class="empty">暂时没有需要关注的活动记录。</div>'}catch{$('audits').textContent='暂时无法读取活动记录。'}}
 document.addEventListener('DOMContentLoaded',async()=>{await Promise.all([loadStatus(),refreshContacts(),loadOptions(),loadAudits()]);$('add-contact').onclick=addContact;$('load').onclick=()=>loadPlan(false);$('preview').onclick=()=>loadPlan(true);$('apply-preview').onclick=applyPreview;$('refresh-audit').onclick=loadAudits;$('check-memory').onclick=checkMemory;$('plan-contact').onchange=()=>{$('memory-result').textContent='';loadStatus();loadPlan(false)};setInterval(()=>{loadStatus();loadAudits()},30000)});
-const _duplicateReasonLabels={duplicate_topic_filtered:'\u5df2\u8fc7\u6ee4\u91cd\u590d\u4e3b\u9898\uff0c\u672a\u5f3a\u884c\u51d1\u6ee1\u8ba1\u5212',underfilled_duplicate_topics:'\u672a\u6392\u6ee1\uff1a\u53ef\u7528\u5185\u5bb9\u4e0e\u5f53\u5929\u5df2\u6709\u4e3b\u9898\u91cd\u590d'};
-const _planStateLabelBase=planStateLabel;
-planStateLabel=function(state,retry){if(state==='SAVED_UNDERFILLED')return '\u8ba1\u5212\u5df2\u4fdd\u5b58 \u00b7 '+_duplicateReasonLabels.underfilled_duplicate_topics;return _planStateLabelBase(state,retry)};

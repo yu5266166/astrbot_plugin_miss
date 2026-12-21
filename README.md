@@ -10,7 +10,7 @@
 
 **AI 对话** · 主动消息 · 私聊陪伴 · 每日行程 · 记忆召回
 
-[![Version](https://img.shields.io/badge/version-v2.0.14-287c78?style=flat-square)](CHANGELOG.md) [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.30.4%20%3C5-52646f?style=flat-square)](https://github.com/AstrBotDevs/AstrBot) [![QQ Group](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1098066657-267ac3?style=flat-square)](#交流与反馈)
+[![Version](https://img.shields.io/badge/version-v2.0.15-287c78?style=flat-square)](CHANGELOG.md) [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.30.4%20%3C5-52646f?style=flat-square)](https://github.com/AstrBotDevs/AstrBot) [![QQ Group](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1098066657-267ac3?style=flat-square)](#交流与反馈)
 
 [功能亮点](#功能亮点) · [安装与配置](#安装与配置) · [隐私与投递边界](#隐私与投递边界) · [更新日志](CHANGELOG.md) · [交流与反馈](#交流与反馈)
 
@@ -42,9 +42,15 @@
 
 重新生成计划先提供预览，管理员确认后才替换未来未投递机会。模型评估超时最多总调用 3 次，间隔 30 秒和 2 分钟；平台投递结果未知时不会自动重发。
 
+### 到点后为什么没有立即发消息？
+
+- 距离用户上次发言不足 5 分钟时先不插话。如果行程仍有效，等满 5 分钟再评估；期间又收到消息则取消这次机会，不追发。
+- 模型会收到实际间隔、已确认送达但未获回复的次数和当天联系主题。仅因近期聊天、尚未回复或重复话题而犹豫时，首次评估可额外复核一次，尝试换个自然的新话题。复核也计入每条机会最多 3 次模型调用的预算。
+- 明确要求安静、免打扰、冷却、额度及未回复暂停优先。没有合适内容仍跳过；不会把历史跳过记录重新发送。管理页用中文说明结果，不再把行程编号当成原因。
+
 ## 安装与配置
 
-1. 在 AstrBot 插件管理中安装 `astrbot_plugin_miss-2.0.14.zip` 并启用插件。兼容版本：AstrBot `>=4.30.4,<5`。
+1. 在 AstrBot 插件管理中安装 `astrbot_plugin_miss-2.0.15.zip` 并启用插件。兼容版本：AstrBot `>=4.30.4,<5`。
 2. 打开插件 Web 管理页，从已有私聊会话添加陪伴联系人，并设置专属称呼和频率。未添加联系人时不会联系任何人，群聊不会出现在联系人选择器中。
 3. 主动消息总开关默认开启。可先查看当天行程或重新生成预览；确认后才会替换未来行程机会。
 4. 记忆总开关默认关闭。开启后默认接入《我会牢牢记得你》；如需对指定联系人使用 LivingMemory，在其“诊断-API”中创建授权，并将授权映射写入插件私有配置 `livingmemory_grants`。键为完整私聊 UMO，值为 LivingMemory 签发的授权，例如：

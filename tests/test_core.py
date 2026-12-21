@@ -145,7 +145,7 @@ class CoreTest(unittest.TestCase):
   old=module.send_text; module.send_text=uncertain
   try:
    with tempfile.TemporaryDirectory() as d:
-    umo='test:FriendMessage:3'; store=MissStorage(Path(d)/'t.db'); store.ensure_contact(umo); store.inbound(umo,time.time()-100,'3','bot','test')
+    umo='test:FriendMessage:3'; store=MissStorage(Path(d)/'t.db'); store.ensure_contact(umo); store.inbound(umo,time.time()-600,'3','bot','test')
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
     store.save_plan(umo,day,[{'planned_at':time.time()-2,'expires_at':time.time()+60,'topic':'轻松话题'}]); row=store.list_plan(umo,day)[0]
     svc=CompanionService(Ctx(),{'auto_send':True,'private_whitelist_umos':[umo],'main_brain_provider_id':'mock','quiet_period':'00:00-00:00'},store)
@@ -196,7 +196,7 @@ class CoreTest(unittest.TestCase):
      async def llm_generate(self,**kwargs):
       if output is None: raise asyncio.TimeoutError()
       return type('R',(),{'completion_text':output})()
-    umo='test:FriendMessage:bad'+expected_reason; s=MissStorage(Path(d)/'t.db'); s.ensure_contact(umo); s.inbound(umo,time.time()-200,'u','b','test')
+    umo='test:FriendMessage:bad'+expected_reason; s=MissStorage(Path(d)/'t.db'); s.ensure_contact(umo); s.inbound(umo,time.time()-600,'u','b','test')
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat(); s.save_plan(umo,day,[{'planned_at':time.time()-2,'expires_at':time.time()+60,'topic':'话题'}])
     svc=CompanionService(Ctx(),{'auto_send':True,'private_whitelist_umos':[umo],'main_brain_provider_id':'mock','quiet_period':'00:00-00:00'},s)
     asyncio.run(svc.deliver(s.list_plan(umo,day)[0]))
@@ -231,7 +231,7 @@ class CoreTest(unittest.TestCase):
    class Ctx:
     async def llm_generate(self,**kwargs): return type('R',(),{'completion_text':json.dumps({'decision':'send','reason_code':'ok','text':'一句新话题。'})})()
    with tempfile.TemporaryDirectory() as d:
-    umo='test:FriendMessage:failed'; s=MissStorage(Path(d)/'t.db'); s.ensure_contact(umo); s.inbound(umo,time.time()-200,'u','b','test')
+    umo='test:FriendMessage:failed'; s=MissStorage(Path(d)/'t.db'); s.ensure_contact(umo); s.inbound(umo,time.time()-600,'u','b','test')
     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat(); s.save_plan(umo,day,[{'planned_at':time.time()-2,'expires_at':time.time()+60,'topic':'话题'}])
     svc=CompanionService(Ctx(),{'auto_send':True,'private_whitelist_umos':[umo],'main_brain_provider_id':'mock','quiet_period':'00:00-00:00'},s)
     asyncio.run(svc.deliver(s.list_plan(umo,day)[0]))
@@ -560,6 +560,20 @@ class CoreTest(unittest.TestCase):
   kept, dropped = deduplicate_opportunities(rows, return_stats=True)
   self.assertEqual([x['topic'] for x in kept],['午间小憩关怀','递上一杯温水','分享一首新歌','聊聊最近读的书'])
   self.assertEqual(dropped,2)
+
+ def test_different_titles_cannot_reuse_draft_during_fill(self):
+  from astrbot_plugin_miss.core.service import deduplicate_opportunities
+  first={'topic':'窗台花开','activity_key':'flowers','draft':'我刚拍到一朵花，想给你看看！'}
+  fill={'topic':'路边随拍','activity_key':'photo','draft':'我刚拍到一朵花 想给你看看。'}
+  self.assertEqual(deduplicate_opportunities([first,fill],return_stats=True),([first],1))
+
+ def test_persisted_scene_filters_repeats_without_merging_generic_context(self):
+  from astrbot_plugin_miss.core.service import deduplicate_opportunities
+  history=[{'topic':'新烤点心','rationale':'烤好一盘饼干，想给你留两块。','draft':''}]
+  repeated={'topic':'厨房小事','rationale':'烤好一盘饼干！想给你留两块'}
+  distinct=[{'topic':'分享新歌','rationale':'近期聊天','draft':''},
+            {'topic':'聊一本书','rationale':'近期聊天','draft':''}]
+  self.assertEqual(deduplicate_opportunities([repeated]+distinct,history,return_stats=True),(distinct,1))
 
  def test_topic_deduplication_respects_persisted_same_day_history(self):
   from astrbot_plugin_miss.core.service import deduplicate_opportunities

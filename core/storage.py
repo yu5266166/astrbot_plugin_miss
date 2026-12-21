@@ -347,7 +347,15 @@ class MissStorage:
                              (status, str(reason)[:100], time.time(), opportunity_id))
             return bool(cur.rowcount)
 
-    def retry_model_timeout(self, opportunity_id, now=None, max_attempts=3):
+    def defer_chat(self, opportunity_id, until):
+        # Defer the same claim, never create another opportunity or spend quota.
+        with self.conn(True) as db:
+            return bool(db.execute(
+                "UPDATE opportunities SET status='PENDING',reason='chat_wait',next_evaluation_at=?,updated_at=? "
+                "WHERE opportunity_id=? AND status='PROCESSING' AND expires_at>?",
+                (until, time.time(), opportunity_id, until)).rowcount)
+
+    def retry_model_timeout(self, opportunity_id, now=None, max_attempts=3, *, calls=1):
         """Persist bounded retries for model evaluation only, never platform sends."""
         now = time.time() if now is None else float(now)
         delays = (30, 120)
@@ -355,7 +363,7 @@ class MissStorage:
             row = db.execute("SELECT evaluation_attempts,status,reason,expires_at FROM opportunities WHERE opportunity_id=?", (opportunity_id,)).fetchone()
             if not row or row['status'] != 'PROCESSING':
                 return {'retry': False, 'attempts': int(row['evaluation_attempts']) if row else 0, 'reason': str(row['reason'] or 'candidate_not_processing') if row else 'candidate_not_processing', 'status': str(row['status']) if row else ''}
-            attempts = int(row['evaluation_attempts']) + 1
+            attempts = int(row['evaluation_attempts']) + calls
             if attempts >= int(max_attempts):
                 reason = f'model_timeout_attempts_{attempts}'
                 db.execute("UPDATE opportunities SET evaluation_attempts=?,status='MODEL_ERROR',reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'", (attempts, reason, now, opportunity_id))
