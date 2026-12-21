@@ -174,6 +174,10 @@ class MissStorage:
         with self.conn(True) as db:
             db.execute("UPDATE opportunities SET status='CANCELLED',reason=?,draft='',updated_at=? WHERE umo=? AND status IN ('PENDING','PROCESSING')",
                        (str(reason)[:100], now, umo))
+            # An admin edit invalidates plans, but is not a reply. Preserve the
+            # current in-flight receipt only if no inbound has already won.
+            db.execute("UPDATE opportunities SET generation=generation+1 WHERE umo=? AND status='SENDING' "
+                       "AND generation=(SELECT generation FROM contacts WHERE umo=?)", (umo, umo))
             db.execute('UPDATE contacts SET generation=generation+1 WHERE umo=?', (umo,))
             if stale_plan:
                 db.execute("UPDATE plans SET status='STALE',updated_at=? WHERE umo=? AND plan_date>=date('now','-1 day')", (now, umo))
@@ -217,7 +221,7 @@ class MissStorage:
     def clear_retry(self, umo, plan_date):
         with self.conn(True) as db: db.execute('DELETE FROM plan_retries WHERE umo=? AND plan_date=?',(umo,plan_date))
 
-    def inbound(self, umo, stamp=None, user_id=None, bot_id=None, platform=None):
+    def inbound(self, umo, stamp=None, user_id=None, bot_id=None, platform=None, *, quiet=False):
         stamp = time.time() if stamp is None else float(stamp)
         with self.conn(True) as db:
             db.execute('''INSERT INTO contacts(umo,last_inbound,unanswered,user_id,bot_id,platform)
@@ -227,6 +231,8 @@ class MissStorage:
                 bot_id=CASE WHEN excluded.bot_id='' THEN contacts.bot_id ELSE excluded.bot_id END,
                 platform=CASE WHEN excluded.platform='' THEN contacts.platform ELSE excluded.platform END''',
                 (umo, stamp, str(user_id or ''), str(bot_id or ''), str(platform or '')))
+            if quiet:
+                db.execute('UPDATE contacts SET paused=1 WHERE umo=?', (umo,))
             # Only a currently-due/claimed evaluation is invalidated. Future daily opportunities remain scheduled.
             db.execute("UPDATE opportunities SET status='CANCELLED',reason='user_interrupted',updated_at=? "
                        "WHERE umo=? AND status IN ('PROCESSING','PENDING') AND planned_at<=? AND kind!='sent'",
@@ -340,7 +346,7 @@ class MissStorage:
 
     def end_evaluation(self, opportunity_id, status, reason):
         """Never overwrite a cancellation that won the race with a model response."""
-        if status not in {'MODEL_ERROR', 'SKIPPED_RULE', 'EXPIRED', 'CANCELLED'}:
+        if status not in {'MODEL_ERROR', 'SKIPPED_RULE', 'SKIPPED_MODEL', 'EXPIRED', 'CANCELLED'}:
             raise ValueError('invalid_evaluation_status')
         with self.conn(True) as db:
             cur = db.execute("UPDATE opportunities SET status=?,reason=?,draft='',updated_at=? WHERE opportunity_id=? AND status='PROCESSING'",

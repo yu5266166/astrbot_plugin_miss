@@ -64,11 +64,24 @@ def build_opportunities(day,zone,windows,count,quiet='00:00-00:00',gap=1,after=0
         result.append(next(s for s in free if s>=min(cap,max(target,lower))))
     return [datetime.fromtimestamp(s,zone) for s in result]
 
+def reply_policy(cfg):
+    policy = normalize_unanswered_policy(cfg.get('unanswered_policy', 'pause'))
+    return policy, max(1, int(cfg.get('unanswered_limit', 3)))
+
+
+def contact_pause(c, cfg):
+    if not c.get('enabled', True): return 'admin_paused'
+    if c.get('paused'): return 'quiet_request'
+    policy, limit = reply_policy(cfg)
+    if policy == 'pause' and c['unanswered'] >= limit: return 'unanswered_limit'
+    return ''
+
+
 def pause_reason(c,cfg,now):
-    if c['paused']: return 'quiet_request'
+    pause = contact_pause(c, cfg)
+    if pause: return pause
     if now-c['last_inbound']<cfg.get('active_minutes',5)*60: return 'recent_chat'
     policy=normalize_unanswered_policy(cfg.get('unanswered_policy','pause'))
-    if policy=='pause' and c['unanswered']>=cfg.get('unanswered_limit',3): return 'unanswered_limit'
     if policy=='off': return ''
     multiplier=2**min(c['unanswered'],5) if policy=='progressive' else 1
     if c['last_sent'] and now-c['last_sent']<cfg.get('min_interval_minutes',30)*60*multiplier: return 'min_interval'

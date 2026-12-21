@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -162,4 +163,219 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.svc.call_model.side_effect = model
         await self.svc.deliver(self.plan())
         self.assertEqual(self.row()['status'], 'CANCELLED')
+        self.send.assert_not_awaited()
+
+    async def test_dec21_three_confirmations_then_wait_for_user(self):
+        def stamp(hour, minute):
+            return datetime(2026, 12, 21, hour, minute, tzinfo=self.zone).timestamp()
+        self.now = stamp(8, 34)
+        self.db.inbound(self.umo)
+        slots = [stamp(*hm) for hm in [(11,20), (11,48), (12,17), (12,45), (13,14)]]
+        self.db.save_plan(self.umo, self.day, [dict(planned_at=t, topic=str(i)) for i,t in enumerate(slots)])
+        self.svc.call_model.side_effect = [SEND, skip('recent_unreplied_proactive'),
+            json.dumps({'decision':'send','text':'路过面包店，闻到桂花香了。'}),
+            skip('unanswered_proactive_message'), json.dumps({'decision':'send','text':'窗台的小番茄终于红了。'}), SEND]
+        for i, stamp_at in enumerate(slots):
+            self.now = stamp_at
+            if i == 4:
+                self.db.inbound(self.umo, self.now-600)
+                self.assertEqual(self.db.get_contact(self.umo)['unanswered'], 0)
+            row, = self.db.due()
+            await asyncio.gather(self.svc.deliver(row), self.svc.deliver(row))
+            self.assertEqual(self.db.get_contact(self.umo)['unanswered'], [1,2,3,3,1][i])
+            self.assertEqual(self.svc.call_model.await_count, [1,3,5,5,6][i])
+        rows = self.db.list_plan(self.umo, self.day)
+        self.assertEqual([r['reason'] for r in rows], ['platform_message_id','regenerated_confirmed',
+                          'regenerated_confirmed','unanswered_limit','platform_message_id'])
+        self.assertEqual(rows[3]['status'], 'SKIPPED_RULE')
+        self.assertEqual(self.send.await_count, 4)
+        for i in (2,4):
+            prompt = json.loads(self.svc.call_model.await_args_list[i].args[0])
+            self.assertEqual(prompt['reply_policy'], {'mode':'pause','limit':3,'allowed':True})
+            self.assertEqual(prompt['timing']['confirmed_unanswered'], i//2)
+            self.assertEqual(prompt['review']['mode'], 'independent_share')
+
+    async def test_silence_codes_rewrite_once_without_forcing_a_send(self):
+        for reason in ('unreplied_recent_proactive_message','awaiting_user_reply','do_not_disturb_unanswered',
+                       'do_not_disturb_unreplied','unanswered_limit','last_proactive_message_unanswered'):
+            with self.subTest(reason=reason):
+                self.svc.call_model.reset_mock()
+                self.svc.call_model.side_effect = [skip(reason), skip('awaiting_reply')]
+                self.plan()
+                await self.svc.deliver(self.db.due()[0])
+                latest = self.db.audits(umo=self.umo)[0]
+                self.assertEqual((latest['status'],latest['reason']), ('SKIPPED_MODEL','model_no_new_topic'))
+                self.assertEqual(self.svc.call_model.await_count, 2)
+        self.send.assert_not_awaited()
+        self.assertEqual(self.db.daily_usage(self.umo, self.day), 0)
+
+    async def test_regeneration_must_not_chase_a_reply(self):
+        self.svc.call_model.side_effect = [skip('awaiting_user_reply'),json.dumps({'decision':'send','text':'你怎么还不回复我？'})]
+        await self.svc.deliver(self.plan())
+        self.assertEqual(self.row()['reason'],'model_no_new_topic')
+        self.send.assert_not_awaited()
+
+    async def test_quiet_request_or_busy_prevents_unanswered_override(self):
+        for message in ('请别打扰我，我在开会','我正在忙','请不要再联系我了'):
+            self.svc.history.return_value = [{'role':'user','content':message}]
+            self.svc.call_model.side_effect = [skip('do_not_disturb_unanswered'), SEND]
+            self.plan(age=600)
+            await self.svc.deliver(self.db.due()[0])
+            self.assertIn(self.db.audits(umo=self.umo)[0]['reason'], ('quiet_request','user_busy'))
+        self.svc.call_model.assert_not_awaited()
+        self.send.assert_not_awaited()
+        self.assertFalse(service._explicit_quiet('不是不让你联系我'))
+        self.assertFalse(service._unanswered_only('user_busy_and_unanswered'))
+
+    async def test_private_event_quiet_then_user_returns(self):
+        from types import SimpleNamespace
+        event = SimpleNamespace(unified_msg_origin=self.umo, get_sender_id=lambda:'demo', get_self_id=lambda:'bot',
+                                get_platform_name=lambda:'test', message_str='请勿打扰')
+        self.addAsyncCleanup(self.svc.stop)
+        await self.svc.inbound(event)
+        self.assertEqual(self.db.get_contact(self.umo)['paused'], 1)
+        event.message_str = '可以聊了'
+        await self.svc.inbound(event)
+        self.assertEqual(self.db.get_contact(self.umo)['paused'], 0)
+
+    async def test_restart_new_day_and_replan_keep_custom_limit(self):
+        self.svc.config['unanswered_limit'] = 1
+        await self.svc.deliver(self.plan())
+        self.now += 86400
+        self.db = self.svc.storage = MissStorage(self.path)
+        self.db.recover()
+        self.day = '2026-12-22'
+        self.db.save_plan(self.umo, self.day, [])
+        self.db.save_plan(self.umo, self.day, [dict(planned_at=self.now, topic='新书')])
+        await self.svc.deliver(self.row())
+        self.assertEqual(self.row()['reason'], 'unanswered_limit')
+        self.svc.call_model.assert_awaited_once()
+        self.send.assert_awaited_once()
+
+    async def test_non_pausing_policies_respect_cooldown(self):
+        from astrbot_plugin_miss.core.schedule import contact_pause, pause_reason
+        c = {'unanswered': 3, 'last_sent': self.now-1300, 'last_inbound':0}
+        for mode in ('逐步降低联系频率','不因未回复暂停'):
+            config={'unanswered_policy':mode, 'min_interval_minutes':20}
+            self.assertEqual(contact_pause(c, config), '')
+            self.assertEqual(pause_reason(c,config,self.now), 'min_interval' if mode.startswith('逐步') else '')
+        self.svc.config.update(unanswered_policy='off',unanswered_limit=1)
+        row=self.plan()
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET unanswered=3')
+        self.svc.call_model.side_effect = [skip('unanswered_limit'), SEND]
+        await self.svc.deliver(row)
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'], 4)
+
+    async def test_unknown_after_rewrite_and_concurrent_delivery(self):
+        self.svc.call_model.side_effect = [skip('unreplied_recent_proactive_message'), SEND]
+        self.send.return_value = None
+        row = self.plan()
+        await asyncio.gather(self.svc.deliver(row),self.svc.deliver(row))
+        self.assertEqual(self.row()['status'], 'DELIVERY_UNKNOWN')
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'], 0)
+        self.assertEqual(self.db.daily_usage(self.umo,self.day),1)
+        self.send.assert_awaited_once()
+        self.svc._write_history.assert_not_awaited()
+
+    async def test_reply_during_platform_send_wins(self):
+        async def receipt(*args):
+            self.db.inbound(self.umo)
+            return {'message_id':'ok'}
+        self.send.side_effect=receipt
+        await self.svc.deliver(self.plan())
+        self.assertEqual(self.row()['status'],'SENT_CONFIRMED')
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'],0)
+
+    async def test_dashboard_contact_isolation_and_pauses(self):
+        from types import SimpleNamespace
+        from urllib.parse import urlencode
+        from starlette.requests import Request
+        from astrbot.dashboard.api.plugins import _call_plugin_extension
+        import astrbot_plugin_miss.main as plugin
+
+        routes = []
+        context = SimpleNamespace(registered_web_apis=routes,
+                                  register_web_api=lambda *args: routes.append(args))
+        app = SimpleNamespace(state=SimpleNamespace(core_lifecycle=SimpleNamespace(star_context=context)))
+        with patch.object(plugin, 'get_astrbot_plugin_data_path', return_value=str(self.path.parent)):
+            star = plugin.MissStar(context, {'enabled': False, 'auto_send':False})
+        await star.initialize()
+        self.addAsyncCleanup(star.terminate)
+        self.assertEqual(len(routes), 11)
+        a, b = self.umo, 'test:FriendMessage:12345678'
+        for umo, name in ((a,'小雨'),(b,'')):
+            star.storage.ensure_contact(umo, display_name=name, in_whitelist=True)
+        with star.storage.conn(True) as db:
+            db.execute('UPDATE contacts SET unanswered=3 WHERE umo=?', (a,))
+        star.storage.audit(a, 'delivery', 'SKIPPED_RULE', 'unanswered_limit', 'private_ref')
+        star.storage.audit(b, 'delivery', 'SKIPPED_MODEL', 'model_no_new_topic')
+
+        async def get(path, umo='', user='admin', expected=200):
+            query = urlencode({'umo':umo}) if umo else ''
+            request = Request({'type':'http', 'method':'GET', 'app':app, 'path':'/'+path,
+                               'query_string':query.encode(), 'headers':[]})
+            response = await _call_plugin_extension('astrbot_plugin_miss/'+path, request, user)
+            self.assertEqual(response.status_code, expected)
+            for secret in (a,b,'private_ref'):
+                self.assertNotIn(secret.encode(),response.body)
+            return json.loads(response.body)
+
+        for path in ('status','audits','plan'):
+            await get(path, a, user='', expected=403)
+            await get(path, 'test:FriendMessage:missing', expected=400)
+        first = await get('status',a)
+        self.assertEqual(first['paused_contacts'],1)
+        self.assertEqual(first['selected_contact']['pause_reason'],'unanswered_limit')
+        self.assertEqual(first['selected_contact']['unanswered_limit'],3)
+        self.assertEqual((await get('status',b))['selected_contact']['unanswered'],0)
+        self.assertEqual([r['reason'] for r in await get('audits',a)], ['unanswered_limit'])
+        self.assertEqual([r['reason'] for r in await get('audits',b)], ['model_no_new_topic'])
+        self.assertEqual([r['contact_label'] for r in await get('audits')], ['…5678','小雨'])
+        star.storage.set_contact_options(b,enabled=False)
+        self.assertEqual((await get('plan',b))['contact']['pause_reason'],'admin_paused')
+        star.storage.inbound(a,quiet=True)
+        self.assertEqual((await get('status',a))['selected_contact']['pause_reason'],'quiet_request')
+        star.storage.inbound(a)
+        self.assertFalse((await get('plan',a))['contact']['paused'])
+
+    async def test_admin_edit_during_send_does_not_count_as_reply(self):
+        async def receipt(*args):
+            self.db.cancel_pending_for_contact(self.umo, 'contact_options_changed')
+            return {'message_id':'confirmed'}
+        self.send.side_effect = receipt
+        await self.svc.deliver(self.plan())
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'], 1)
+
+    async def test_paused_contact_reply_resets_counter_not_admin_pause(self):
+        from types import SimpleNamespace
+        await self.svc.deliver(self.plan())
+        self.db.set_contact_options(self.umo, enabled=False)
+        event=SimpleNamespace(unified_msg_origin=self.umo, get_sender_id=lambda:'demo',get_self_id=lambda:'bot',
+                              get_platform_name=lambda:'test',message_str='回来了')
+        await self.svc.inbound(event)
+        contact=self.db.get_contact(self.umo)
+        self.assertEqual((contact['unanswered'],contact['enabled']), (0,0))
+        self.assertFalse(self.svc._tasks)
+
+    async def test_no_daily_generation_at_pause_limit(self):
+        self.svc.config['unanswered_limit']=1
+        await self.svc.deliver(self.plan())
+        self.now += 86400
+        await self.svc.ensure_daily_plan(self.umo)
+        self.svc.call_model.assert_awaited_once()
+
+    async def test_silence_after_timeout_uses_only_remaining_budget(self):
+        self.svc.call_model.side_effect=[TimeoutError(),skip('unreplied_recent_proactive_message'),SEND]
+        await self.svc.deliver(self.plan())
+        self.now+=30
+        await self.svc.deliver(self.db.due()[0])
+        self.assertEqual(self.row()['reason'],'regenerated_confirmed')
+        self.assertEqual(self.svc.call_model.await_count,3)
+        self.send.assert_awaited_once()
+
+    async def test_model_cannot_impersonate_cancellation(self):
+        self.svc.call_model.return_value=skip('user_interrupted')
+        await self.svc.deliver(self.plan())
+        self.assertEqual(self.row()['status'],'SKIPPED_MODEL')
         self.send.assert_not_awaited()

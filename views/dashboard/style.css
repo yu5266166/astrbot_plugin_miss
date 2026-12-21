@@ -17,3 +17,13 @@ body{background:radial-gradient(ellipse at 12% 0%,#eeedff 0,transparent 31%),var
 @media(max-width:560px){.live-copy small{white-space:normal}}
 .memory-check{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0;color:#58657d}
 .live-copy #memory-connection{white-space:normal;overflow-wrap:anywhere;max-width:320px;line-height:1.55}
+
+.reply-progress{margin:12px 0;padding:10px 14px;background:#f4f6fa;color:#536079;border-radius:12px;font-size:14px;font-weight:600;line-height:1.6;font-variant-numeric:tabular-nums}
+.reply-progress::before{content:"";display:inline-block;width:8px;height:8px;margin-right:9px;border-radius:50%;background:currentColor;vertical-align:1px}
+.reply-progress.ok{background:#edf9f4;color:#137458}
+.reply-progress.near{background:#fff5e5;color:#9a520a}
+.reply-progress.paused{background:#fff0f1;color:#ae3246}
+.audit-tools{display:flex;gap:10px;align-items:center;flex-shrink:0}
+.audit-tools select{width:auto;min-width:132px}
+.audit span{overflow-wrap:anywhere}
+@media(max-width:650px){.activity .panel-heading{align-items:stretch;flex-direction:column;gap:12px}.audit-tools select{flex:1;min-width:0}.reply-progress{font-size:13px}}

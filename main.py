@@ -1,8 +1,6 @@
 import asyncio, re, time
 from contextlib import suppress
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
@@ -10,7 +8,7 @@ from astrbot.api.web import json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 from .core.storage import MissStorage
 from .core.service import CompanionService
-from .core.schedule import daily_limit, normalize_unanswered_policy
+from .core.schedule import daily_limit, contact_pause, reply_policy
 def flatten_config(value):
     """Accept AstrBot's flat runtime config and nested section-shaped configs."""
     if not isinstance(value,dict): return {}
@@ -34,7 +32,7 @@ def flatten_config(value):
                 out[key]=item
     walk(value); return out
 
-@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.15')
+@register('astrbot_plugin_miss','黎漫漫','我想您了（主动消息）','2.0.16')
 class MissStar(Star):
     def __init__(self,context:Context,config:dict):
         super().__init__(context); self.context=context; self.config=flatten_config(config or {})
@@ -89,22 +87,36 @@ class MissStar(Star):
             page+=1
         return sorted(found.values(),key=lambda row:(row['title'],row['platform'],row['umo']))
 
+    def _reply_status(self, contact):
+        policy, limit = reply_policy(self.config)
+        reason = contact_pause(contact, self.config)
+        return {'enabled': bool(contact['enabled']), 'unanswered': contact['unanswered'],
+                'unanswered_policy': policy, 'unanswered_limit': limit,
+                'paused': bool(reason), 'pause_reason': reason}
+
+    def _listed_contact(self, umo):
+        contact = self.storage.get_contact(umo) if self._private_umo(umo) else None
+        return contact if contact and contact.get('in_whitelist') else None
+
     async def api_status(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
         contacts=self.storage.list_contacts()
-        today=datetime.now(ZoneInfo(self.config.get('timezone','Asia/Shanghai'))).date().isoformat()
         summaries=[]
         for contact in contacts:
             day=self.service.local_now(contact['umo']).date().isoformat()
             rows=self.storage.list_plan(contact['umo'],day)
             summaries.append((contact,rows,day))
         selected_umo=str(request.query.get('umo') or '')
-        selected_memory=self.service.public_memory_connection(selected_umo) if selected_umo and self._private_umo(selected_umo) else self.service.public_memory_connection()
+        selected = next((c for c in contacts if c['umo'] == selected_umo), None)
+        if selected_umo and not selected:
+            return json_response({'error':'not_whitelisted'}, status_code=400)
+        selected_memory = self.service.public_memory_connection(selected_umo) if selected else self.service.public_memory_connection()
         return json_response({'enabled':bool(self.config.get('enabled',True)),'auto_send':bool(self.config.get('auto_send',True)),
             'whitelist_count':len(contacts),'enabled_contacts':sum(bool(c['enabled']) for c in contacts),
             'today_opportunities':sum(len(rows) for _,rows,_ in summaries),
             'today_sent':sum(self.storage.daily_usage(c['umo'],day) for c,_,day in summaries),
-            'paused_contacts':sum(normalize_unanswered_policy(self.config.get('unanswered_policy','pause'))=='pause' and int(c.get('unanswered',0))>=int(self.config.get('unanswered_limit',3)) for c in contacts),
+            'paused_contacts':sum(bool(contact_pause(c, self.config)) for c in contacts),
+            'selected_contact':self._reply_status(selected) if selected else None,
             'contacts_waiting_retry':sum(bool(self.storage.get_retry(c['umo'],day)) for c,_,day in summaries),
             'delivery_mode':'active' if self.config.get('auto_send',True) else 'preview_only',
             'jev_enabled':bool(self.config.get('jev_enabled',True)),
@@ -123,11 +135,12 @@ class MissStar(Star):
     async def api_plan(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
         umo=str(request.query.get('umo') or '')
-        if not self.service.allowed(umo): return json_response({'error':'not_whitelisted'},status_code=400)
+        contact = self._listed_contact(umo)
+        if not contact: return json_response({'error':'not_whitelisted'},status_code=400)
         now=self.service.local_now(umo); rows=self.storage.list_plan(umo,now.date().isoformat())
         for row in rows: row.pop('draft',None); row['umo']=self.storage.safe_hash(umo)
-        contact=self.storage.get_contact(umo) or {}
-        public_contact={k:contact.get(k) for k in ('frequency','enabled','timezone','last_sent','unanswered','paused','last_jev','display_name')}
+        public_contact={k:contact.get(k) for k in ('frequency','timezone','last_sent','last_jev','display_name')}
+        public_contact.update(self._reply_status(contact))
         plan_date=now.date().isoformat(); retry=self.storage.get_retry(umo,plan_date)
         mode=contact.get('frequency','均衡'); target_count=daily_limit(mode)
         accounted_count=self.service._counted_opportunities(rows)
@@ -198,7 +211,7 @@ class MissStar(Star):
         before=dict(contact)
         try:
             self.storage.set_contact_options(umo,frequency=data.get('frequency'),enabled=data.get('enabled'),timezone=data.get('timezone'),
-                preference=data.get('preference'),display_name=str(data.get('display_name') or '').strip()[:40])
+                preference=data.get('preference'),display_name=str(data.get('display_name', before.get('display_name')) or '').strip()[:40])
         except ValueError: return json_response({'error':'invalid_contact_options'},status_code=400)
         after=self.storage.get_contact(umo) or {}
         if any(before.get(key)!=after.get(key) for key in ('frequency','enabled','timezone')):
@@ -219,8 +232,17 @@ class MissStar(Star):
     async def api_audits(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
         umo=str(request.query.get('umo') or '')
+        if umo and not self._listed_contact(umo):
+            return json_response({'error':'not_whitelisted'}, status_code=400)
         rows = self.storage.audits(umo=umo or None)
+        labels = {} if umo else {
+            self.storage.safe_hash(c['umo']): c.get('display_name') or '…' + c['umo'].rsplit(':', 1)[-1][-4:]
+            for c in self.storage.list_contacts()
+        }
         for row in rows:
+            identity = row.pop('umo_hash', '')
+            if not umo:
+                row['contact_label'] = labels.get(identity, '系统或已移除联系人')
             # Keep internal correlation IDs only in the local audit trail.
             if not re.fullmatch(r'threshold_(?:not_)?met|underfilled_[0-9]+|scheduled|preview', row.get('ref') or ''):
                 row['ref'] = ''

@@ -3,12 +3,16 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 const script = fs.readFileSync(path.join(__dirname, '../views/dashboard/app.js'), 'utf8');
-const audits = {};
+const elements = {};
+const el = id => elements[id] ??= {style:{}, value:'', textContent:'', innerHTML:''};
+const audits = el('audits');
+el('plan-contact').value = 'A';
+el('audit-scope').value = 'current';
 const rows = ['duplicate_care_topic', 'recent_chat_and_duplicate_topic', 'avoid_disturbing_unresponsive_user']
   .map(reason => ({reason, stage: 'delivery', status: 'SKIPPED_RULE', ref: 'a'.repeat(32)}));
 const context = {
-  document: {addEventListener() {}, getElementById: () => audits},
-  window: {AstrBotPluginView: {ready: async () => {}, apiGet: async () => rows}},
+  document: {addEventListener() {}, getElementById: el},
+  window: {AstrBotPluginView: {ready: async () => {}, apiGet: async (path,params) => {assert.equal(params.umo,'A');return rows}}},
 };
 vm.runInNewContext(script, context);
 const {reasonLabel, auditDetail, loadAudits, planStateLabel} = context;
@@ -24,8 +28,54 @@ assert.match(planStateLabel('SAVED_UNDERFILLED'), /未排满/);
 for (const code of ['<script>', 'score_private', 'new_unmapped_code', 'constructor', 'a'.repeat(32)]) {
   assert.doesNotMatch(reasonLabel(code), /[a-zA-Z_<>]/);
 }
-loadAudits().then(() => {
+const {renderProgress, selectContact, activityStatus} = context;
+for(const [n,tone] of [[0,'ok'],[1,'ok'],[2,'near'],[3,'paused']]){
+  renderProgress({unanswered:n,unanswered_limit:3,unanswered_policy:'pause',pause_reason:n===3?'unanswered_limit':''});
+  assert.ok(el('reply-progress').className.endsWith(tone));
+  assert.ok(el('reply-progress').textContent.includes(`${n}/3`));
+}
+assert.match(el('reply-progress').textContent,/等待对方发言/);
+for(const policy of ['off','progressive']){
+  renderProgress({unanswered:4,unanswered_limit:3,unanswered_policy:policy});
+  assert.doesNotMatch(el('reply-progress').textContent,/已暂停|4\/3/);
+}
+assert.equal(activityStatus({status:'SKIPPED_RULE',reason:'recent_unreplied_proactive'}),'模型主动跳过');
+assert.equal(activityStatus({status:'SKIPPED_RULE',reason:'unanswered_limit'}),'系统规则拦截');
+assert.equal(activityStatus({status:'SKIPPED_MODEL'}),'模型主动跳过');
+assert.equal(reasonLabel('model_no_new_topic'),'模型未生成有效的新话题');
+assert.equal(reasonLabel('regenerated_confirmed'),'重新生成后送达');
+loadAudits().then(async () => {
   for (const row of rows) assert.ok(audits.innerHTML.includes(reasonLabel(row.reason)));
   assert.doesNotMatch(audits.innerHTML, /原因码|a{32}|duplicate_|_unresponsive/);
-  console.log('Dashboard labels and rendered audit rows passed.');
+  const bridge=context.window.AstrBotPluginView;
+  el('audit-scope').value='all';
+  bridge.apiGet=async(path,params)=>{assert.equal(params.umo,undefined);return [{...rows[0],contact_label:'<小雨>'}]};
+  await loadAudits();
+  assert.match(audits.innerHTML,/&lt;小雨&gt;/);
+  el('audit-scope').value='current';
+  const pending=[];
+  bridge.apiGet=(path,params)=>new Promise(resolve=>pending.push({path,umo:params.umo,resolve}));
+  const run=[];
+  for(const id of ['A','B','A']){
+    el('plan-contact').value=id;
+    run.push(selectContact());
+    await new Promise(setImmediate);
+  }
+  assert.equal(pending.length,9);
+  for(const [i,r] of pending.entries())assert.equal(r.umo,['A','B','A'][Math.floor(i/3)]);
+  for(let i=8;i>=0;i--){
+    const latest=i>=6;
+    const reason=latest?'regenerated_confirmed':'quiet_request';
+    pending[i].resolve(({plan:{opportunities:[{topic:latest?'新话题':'旧话题'}]},
+      status:{enabled:true,auto_send:true,selected_contact:{unanswered:latest?2:1,unanswered_policy:'pause',unanswered_limit:3},
+              memory_connection:latest?{state:'disabled'}:{state:'not_checked'}},
+      audits:[{reason,status:'SENT_CONFIRMED',stage:'delivery'}]})[pending[i].path]);
+    await new Promise(setImmediate);
+  }
+  await Promise.all(run);
+  assert.match(el('timeline').innerHTML,/新话题/);
+  assert.match(el('reply-progress').textContent,/2\/3/);
+  assert.match(el('memory-connection').textContent,/关闭/);
+  assert.match(audits.innerHTML,/重新生成后送达/);
+  console.log('Dashboard labels, contact isolation, scope and out-of-order responses passed.');
 }).catch(error => {console.error(error); process.exitCode=1;});
