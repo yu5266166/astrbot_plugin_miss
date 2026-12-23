@@ -59,6 +59,71 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
         self.svc._write_history.assert_awaited_once()
 
+    async def test_cooldown_rechecks_at_boundary_without_spending_budget(self):
+        row=self.plan()
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET last_sent=? WHERE umo=?',(self.now-1190,self.umo))
+        await self.svc.deliver(row)
+        self.assertEqual((self.row()['reason'],self.row()['next_evaluation_at']),('interval_wait',self.now+10))
+        self.svc.call_model.assert_not_awaited()
+        self.db.recover()
+        self.now+=9
+        self.assertEqual(self.db.due(),[])
+        self.now+=1
+        await self.svc.deliver(self.db.due()[0])
+        self.send.assert_awaited_once()
+        self.svc.call_model.assert_awaited_once()
+
+    async def test_progressive_interval_and_inbound_cancellation(self):
+        row=self.plan(ttl=3000)
+        self.svc.config['unanswered_policy']='progressive'
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET last_sent=?,unanswered=1 WHERE umo=?',(self.now-1250,self.umo))
+        await self.svc.deliver(row)
+        self.assertEqual(self.row()['next_evaluation_at'],self.now+1150)
+        self.db.inbound(self.umo)
+        self.assertEqual(self.row()['status'],'CANCELLED')
+        self.svc.call_model.assert_not_awaited()
+
+    async def test_cooldown_at_expiry_is_not_retried(self):
+        row=self.plan(ttl=10)
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET last_sent=? WHERE umo=?',(self.now-1190,self.umo))
+        await self.svc.deliver(row)
+        self.assertEqual((self.row()['status'],self.row()['reason']),('SKIPPED_RULE','min_interval'))
+        self.svc.call_model.assert_not_awaited()
+
+    async def test_preview_reuses_future_topic_but_rejects_changed_scope(self):
+        self.db.save_plan(self.umo,self.day,[{'planned_at':self.now+30,'topic':'分享新歌'}])
+        self.svc.call_model.return_value=json.dumps({'opportunities':[{'topic':'分享新歌','index':0}]})
+        preview=await self.svc.preview(self.umo)
+        self.assertEqual([r['topic'] for r in preview['items']],['分享新歌'])
+        self.assertNotIn('分享新歌',json.loads(self.svc.call_model.await_args_list[0].args[0])['avoid_topics'])
+        self.now+=31
+        result=await self.svc.apply_preview(self.umo,preview['preview_token'])
+        self.assertEqual(result['reason'],'plan_changed_after_preview')
+        self.assertEqual(self.db.plan_revision(self.umo,self.day),1)
+        self.assertEqual((await self.svc.preview(self.umo))['items'],[])
+        self.send.assert_not_awaited()
+
+    async def test_no_remaining_slots_skips_context_reads(self):
+        self.now+=12*3600
+        self.svc.recall_memory=AsyncMock()
+        self.assertEqual((await self.svc.preview(self.umo))['reason'],'no_remaining_slots')
+        for fn in (self.svc.history,self.svc.recall_memory,self.svc.weather.get,self.svc.call_model):
+            fn.assert_not_awaited()
+
+    async def test_default_memory_respects_configured_character_limit(self):
+        from types import SimpleNamespace as NS
+        compose=AsyncMock(return_value='记'*500)
+        plugin=NS(service=NS(bridge_compose_context=compose))
+        ctx=NS(get_registered_star=lambda _:NS(star_cls=plugin),
+               persona_manager=NS(resolve_selected_persona=AsyncMock(return_value=('demo',None,None))))
+        bridge=service.MemoryCompanionBridge(ctx,{'memory_enabled':True,'memory_max_chars':200})
+        result,reason=await bridge.recall(self.umo,dict(user_id='demo',bot_id='bot',platform='test'),'query')
+        self.assertEqual((len(result),reason),(200,'memorycompanion_ok'))
+        self.assertEqual(compose.await_args.kwargs['max_chars'],200)
+
     async def test_active_chat_wait_resumes_after_restart(self):
         row = self.plan(age=60)
         await self.svc.deliver(row)
@@ -311,8 +376,10 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         star.storage.audit(a, 'delivery', 'SKIPPED_RULE', 'unanswered_limit', 'private_ref')
         star.storage.audit(b, 'delivery', 'SKIPPED_MODEL', 'model_no_new_topic')
 
-        async def get(path, umo='', user='admin', expected=200):
-            query = urlencode({'umo':umo}) if umo else ''
+        async def get(path, umo='', user='admin', expected=200, scoped=False):
+            params = {'umo': umo} if umo else {}
+            if scoped: params['scoped'] = '1'
+            query = urlencode(params)
             request = Request({'type':'http', 'method':'GET', 'app':app, 'path':'/'+path,
                                'query_string':query.encode(), 'headers':[]})
             response = await _call_plugin_extension('astrbot_plugin_miss/'+path, request, user)
@@ -325,6 +392,19 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             await get(path, a, user='', expected=403)
             await get(path, 'test:FriendMessage:missing', expected=400)
         first = await get('status',a)
+        self.assertEqual(first['selected_umo'], star.storage.safe_hash(a))
+        self.assertEqual(first['weather_city'], '广州')
+        star.config['weather_city'] = ' 杭州 '
+        star.service.weather_reasons.update({a:'weather_ok', b:'weather_timeout'})
+        self.assertEqual((await get('status',b))['weather_status'],'weather_timeout')
+        self.assertEqual((await get('status',a))['weather_city'],'杭州')
+        star.config['weather_city'] = ' '
+        self.assertEqual((await get('status',a))['weather_status'],'weather_not_configured')
+        self.assertEqual((await get('plan',b))['weather_degradation'],'weather_not_configured')
+        scoped = await get('audits',a,scoped=True)
+        self.assertEqual(scoped['contact_key'],first['selected_umo'])
+        self.assertEqual(scoped['rows'],await get('audits',a))
+        self.assertEqual((await get('audits',scoped=True))['contact_key'],'all')
         self.assertEqual(first['paused_contacts'],1)
         self.assertEqual(first['selected_contact']['pause_reason'],'unanswered_limit')
         self.assertEqual(first['selected_contact']['unanswered_limit'],3)
@@ -338,6 +418,110 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await get('status',a))['selected_contact']['pause_reason'],'quiet_request')
         star.storage.inbound(a)
         self.assertFalse((await get('plan',a))['contact']['paused'])
+
+        star._private_session_options=AsyncMock(return_value=[{'umo':a,'title':'小雨'},{'umo':b,'title':'阿禾'}])
+        async def add(umo,frequency,expected=200):
+            async def receive():
+                return {'type':'http.request','body':json.dumps({'umo':umo,'frequency':frequency,'display_name':'新称呼'}).encode()}
+            request=Request({'type':'http','method':'POST','app':app,'path':'/contacts/add',
+                             'query_string':b'','headers':[(b'content-type',b'application/json')]},receive)
+            response=await _call_plugin_extension('astrbot_plugin_miss/contacts/add',request,'admin')
+            self.assertEqual(response.status_code,expected)
+        star.storage.save_plan(a,self.day,[{'planned_at':self.now+1800,'topic':'画画'}])
+        await add(a,star.storage.get_contact(a)['frequency'])
+        self.assertEqual(star.storage.list_plan(a,self.day)[0]['status'],'PENDING')
+        await add(a,'多聊')
+        self.assertEqual(star.storage.list_plan(a,self.day)[0]['reason'],'contact_options_changed')
+        star.storage.set_contact_options(b,in_whitelist=False)
+        await add(b,'无效',400)
+        self.assertFalse(star.storage.get_contact(b)['in_whitelist'])
+
+    async def test_confirmed_timestamp_excludes_unknown_after_restart(self):
+        await self.svc.deliver(self.plan())
+        confirmed = self.now
+        self.now += 86400
+        self.day = '2026-12-22'
+        self.db.save_plan(self.umo, self.day, [{'planned_at':self.now-1,'expires_at':self.now+900,'topic':'海边'}])
+        self.send.return_value = None
+        await self.svc.deliver(self.row())
+        self.assertEqual(self.row()['status'], 'DELIVERY_UNKNOWN')
+        db = MissStorage(self.path)
+        db.recover()
+        self.assertEqual(db.last_confirmed_at(self.umo),confirmed)
+        self.assertEqual(db.get_contact(self.umo)['unanswered'],1)
+        self.assertEqual(db.get_contact(self.umo)['last_sent'],self.now)
+        other='other:FriendMessage:demo'
+        db.ensure_contact(other,in_whitelist=True)
+        self.assertIsNone(db.last_confirmed_at(other))
+        db.inbound(other)
+        self.assertEqual(db.get_contact(self.umo)['unanswered'],1)
+        db.inbound(self.umo)
+        self.assertEqual(db.get_contact(self.umo)['unanswered'],0)
+        self.assertEqual(db.last_confirmed_at(self.umo),confirmed)
+
+    async def test_host_lifecycle_recovers_once_and_drains_scheduler(self):
+        from types import SimpleNamespace
+        import astrbot_plugin_miss.main as plugin
+        context=SimpleNamespace(register_web_api=lambda *args:None)
+        with patch.object(plugin,'get_astrbot_plugin_data_path',return_value=str(self.path.parent)):
+            star=plugin.MissStar(context,{'enabled':True,'auto_send':False})
+        star.storage.ensure_contact(self.umo,in_whitelist=True)
+        star.storage.save_plan(self.umo,self.day,[{'planned_at':self.now-10,'topic':'画画'}])
+        with star.storage.conn(True) as db:
+            db.execute("UPDATE opportunities SET status='SENDING'")
+        with patch.object(star.storage,'recover',wraps=star.storage.recover) as recovery, patch.object(star.service,'dispatch'):
+            await star.initialize()
+            try:
+                await asyncio.sleep(0)
+                recovery.assert_called_once_with()
+                self.assertEqual(star.storage.list_plan(self.umo,self.day)[0]['status'],'DELIVERY_UNKNOWN')
+                self.assertTrue(star.service.running)
+            finally:
+                await star.terminate()
+        self.assertTrue(star.task.done())
+        self.assertFalse(star.service._active_tasks)
+        self.send.assert_not_awaited()
+
+    async def test_host_history_signatures_and_delivery_identity(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import create_autospec
+        from astrbot.core.conversation_mgr import ConversationManager
+        from astrbot.core.agent.conversation_events import ConversationEventWriter
+        manager=create_autospec(ConversationManager,instance=True)
+        writer=create_autospec(ConversationEventWriter,instance=True)
+        manager.create_event_writer.return_value=writer
+        svc=service.CompanionService(NS(conversation_manager=manager),{},self.db)
+        await svc._write_history(self.umo,'session','模拟消息','attempt')
+        manager.create_event_writer.assert_awaited_once_with(conversation_id='session',unified_msg_origin=self.umo)
+        writer.append_message.assert_awaited_once_with({'role':'assistant','content':'模拟消息'},event_id='miss:attempt')
+
+    async def test_jev_preserves_future_topic_once_not_confirmed_topic(self):
+        self.db.inbound(self.umo,self.now-60)
+        self.db.save_plan(self.umo,self.day,[{'planned_at':self.now-300,'topic':'分享新歌'},
+                                             {'planned_at':self.now+1800,'topic':'聊一本书'}])
+        with self.db.conn(True) as db:
+            db.execute("UPDATE opportunities SET status='SENT_CONFIRMED' WHERE planned_at<?",(self.now,))
+        self.svc.jev.judge=AsyncMock(return_value=.8)
+        self.svc.call_model.return_value=json.dumps({'opportunities':[{'index':0,'topic':'分享新歌'},
+                                                                      {'index':1,'topic':'聊一本书'}]})
+        await self.svc._evaluate_after_quiet_locked(self.umo,1,'bot')
+        prompt=json.loads(self.svc.call_model.await_args_list[0].args[0])
+        self.assertEqual(prompt['protected_topics'],['分享新歌'])
+        self.assertEqual(self.db.plan_revision(self.umo,self.day),2)
+        self.assertEqual([(r['topic'],r['status']) for r in self.db.list_plan(self.umo,self.day)],
+                         [('分享新歌','SENT_CONFIRMED'),('聊一本书','PENDING')])
+
+    async def test_preview_command_names_and_memory_schema(self):
+        import astrbot_plugin_miss.main as plugin
+        from astrbot.core.star.register.star_handler import get_handler_full_name, star_handlers_registry, CommandFilter
+        md=star_handlers_registry.get_handler_by_full_name(get_handler_full_name(plugin.MissStar.preview_command))
+        command=next(f for f in md.event_filters if isinstance(f,CommandFilter))
+        self.assertEqual(command.command_name,'我想你了计划预览')
+        self.assertIn('我想您了计划预览',command.alias)
+        schema=json.loads((Path(plugin.__file__).parent/'_conf_schema.json').read_text('utf8'))
+        self.assertEqual(plugin.flatten_config(schema)['livingmemory_grants'],'')
+        self.assertIn('LivingMemory记忆授权（暂不支持，默认使用：我会牢牢记得你）。',str(schema))
+        self.assertEqual(plugin.flatten_config({'livingmemory_grants':{self.umo:'test'}})['livingmemory_grants'][self.umo],'test')
 
     async def test_admin_edit_during_send_does_not_count_as_reply(self):
         async def receipt(*args):

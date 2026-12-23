@@ -8,7 +8,7 @@ from .jev import SystemOneJev, JevError
 from .platforms import send_text, message_id
 from .memory import MemoryCompanionBridge
 from .weather import OpenMeteo
-from .schedule import bounds, daily_limit, build_opportunities, in_period, minutes, reply_policy, contact_pause
+from .schedule import bounds, daily_limit, build_opportunities, in_period, minutes, reply_policy, contact_pause, cooldown_until
 from .storage import PlanRevisionConflict
 MODEL_TIMEOUT_SECONDS=120
 PROVIDER_TIMEOUT_GRACE_SECONDS=15
@@ -374,6 +374,11 @@ class CompanionService:
         return bool(contact and contact.get('in_whitelist') and contact.get('enabled',True))
     def lock(self,umo): return self._locks.setdefault(umo,asyncio.Lock())
     @staticmethod
+    def _reserved_for_replacement(rows, now):
+        # Match save_plan: only future, unclaimed PENDING rows are archived.
+        return [r for r in rows if not (r['status']=='PENDING' and r['planned_at']>now)]
+
+    @staticmethod
     def _counted_opportunities(rows,now=None):
         now=time.time() if now is None else float(now)
         counted={'SENDING','SENT_CONFIRMED','DELIVERY_UNKNOWN','SKIPPED_RULE','SKIPPED_MODEL','MODEL_ERROR','SEND_FAILED'}
@@ -415,6 +420,7 @@ class CompanionService:
             values.setdefault('elapsed_ms', int((time.monotonic() - started) * 1000))
             values['purpose'] = purpose
             self.model_diagnostics[diagnostic_key] = values
+            self.model_diagnostics.pop((umo, None), None)
             self.model_diagnostics[umo, None] = values
             return values
         provider = ''
@@ -496,11 +502,6 @@ class CompanionService:
             if scheduled and self.storage.plan_state(umo,local,[],self.storage.get_retry(umo,day.isoformat())) not in ('NOT_GENERATED','RETRY_DUE'):
                 return None
             contact=self.storage.get_contact(umo); generation=int((contact or {}).get('generation',0)); mode=contact.get('frequency') if contact else self.config.get('default_frequency','均衡（最多7次）')
-            messages=await self.history(umo)
-            identity=self.storage.get_contact(umo) or {}
-            memory_text,memory_reason=await self.recall_memory(umo,{k:identity.get(k,'') for k in ('user_id','bot_id','platform')},'今日陪伴计划背景')
-            weather_text,weather_reason=await self.weather.get(self.config.get('weather_city','广州'))
-            self.weather_reasons[umo]=weather_reason
             windows=[self.config.get(k,d) for k,d in [('morning_window',WINDOWS[0]),('day_window',WINDOWS[1]),('evening_window',WINDOWS[2])]]
             now_ts=time.time(); quiet=str(self.config.get('quiet_period','22:00-07:30'))
             existing,target_count,count=self._target_and_remaining(umo,day,mode,local.tzinfo,windows,quiet,now_ts)
@@ -517,13 +518,13 @@ class CompanionService:
                 self.storage.clear_retry(umo,day.isoformat())
                 self.storage.audit(umo,'plan','SAVED_EMPTY','no_remaining_slots',ref)
                 return {'status':'EMPTY','reason':'no_remaining_slots','items':[]}
+            messages=await self.history(umo)
+            identity=self.storage.get_contact(umo) or {}
+            memory_text,memory_reason=await self.recall_memory(umo,{k:identity.get(k,'') for k in ('user_id','bot_id','platform')},'今日陪伴计划背景')
+            weather_text,weather_reason=await self.weather.get(self.config.get('weather_city','广州'))
+            self.weather_reasons[umo]=weather_reason
             today_rows=existing
-            replaceable={'PENDING','PROCESSING'}
-            protected_rows=[r for r in today_rows if r['status'] not in replaceable]
-            # All visible same-day opportunities are reserved, including already
-            # evaluated and delivery-unknown rows. Replaced legacy rows are hidden
-            # by list_plan and therefore do not block a fresh plan.
-            dedup_reserved=list(today_rows)
+            dedup_reserved=self._reserved_for_replacement(today_rows,now_ts)
             avoid_topics=list(dict.fromkeys(r['topic'] for r in dedup_reserved if r.get('topic')))
             prompt=json.dumps({'instruction':RULES,'task':'生成今天剩余联系时段的日常陪伴计划。每个机会必须是不同的角色日常片段、互动主题和活动族，结合主人格背景和对应当地时刻，清楚体现角色正在做什么、由何事自然想起联系人、如何关心；角色地点活动允许演绎但不得冒充现实事实或编造用户近况。排除 avoid_topics 中已安排或已用主题，机会之间也不得重复。每项必须返回唯一 topic_key 和 activity_key；同一活动族只能出现一次。本次应尽量准确安排 scheduled_times 的全部时段，每个机会 index 必须对应时段下标；宁可少安排，也不能用换词方式凑满数量。每项 rationale 简述角色场景与想到联系人的自然缘由，draft 是自然亲密而非模板式表达。严格返回 JSON 对象，格式: {"summary":"短摘要","opportunities":[{"index":0,"topic":"具体独特主题","topic_key":"unique_topic_key","activity_key":"activity_family","rationale":"角色当下场景及联系缘由","expires_minutes":45,"draft":""}]}。','local_date':day.isoformat(),'local_time':local.isoformat(),'timezone':str(local.tzinfo),'scheduled_times':[x.isoformat() for x in times],'daily_target':target_count,'already_accounted':self._counted_opportunities(today_rows,now_ts),'requested_count':count,'available_slots':len(times),'avoid_topics':avoid_topics,'history':messages,'optional_memory':memory_text,'weather_facts':weather_text},ensure_ascii=False)
             try:
@@ -568,23 +569,30 @@ class CompanionService:
                         duplicate_filtered += fill_dropped
                     except Exception as fill_exc:
                         logger.info('plan fill pass failed (%s)',type(fill_exc).__name__)
+                finished=time.time()
+                items=[r for r in items if r['planned_at']>finished]
+                reserved=self._reserved_for_replacement(self.storage.list_plan(umo,day.isoformat()),finished)
+                items,dropped=deduplicate_opportunities(items,reserved,return_stats=True)
+                duplicate_filtered+=dropped
                 self.model_diagnostics.setdefault((umo,'plan'),{}).update({'duplicate_topic_filtered':duplicate_filtered})
                 plan_diag=self.public_model_diagnostics(umo,'plan')
                 if not self.allowed(umo) or (self.storage.get_contact(umo) or {}).get('generation') != generation:
                     self.storage.audit(umo,'plan','CANCELLED','user_interrupted_during_generation',ref)
                     return {'status':'CANCELLED','reason':'user_interrupted','items':[]}
-                items=[r for r in items if r['planned_at']>time.time()]
                 shortfall=max(0,count-len(items))
                 if duplicate_filtered and shortfall:
                     plan_diag['underfill_reason']='duplicate_topic_filtered'
                     self.model_diagnostics[umo,'plan']['underfill_reason']='duplicate_topic_filtered'
                 if preview: return {'status':'PREVIEW','reason':'generated' if items else 'model_returned_empty_plan','items':items,'summary':str(data.get('summary',''))[:500],'target_count':target_count,'accounted_count':self._counted_opportunities(today_rows,now_ts),'requested_count':count,'available_slots':len(times),'shortfall':shortfall,'fill_attempted':fill_attempted,'plan_date':day.isoformat(),'generation':generation,'plan_revision':plan_revision_snapshot,'model_diagnostics':plan_diag}
-                saved=self.storage.save_plan(umo,day.isoformat(),items,str(data.get('summary','')),expected_generation=generation)
+                saved=self.storage.save_plan(umo,day.isoformat(),items,str(data.get('summary','')),now=finished,expected_generation=generation,expected_revision=plan_revision_snapshot)
                 if saved is None:
                     self.storage.audit(umo,'plan','CANCELLED','user_interrupted_during_generation',ref); return {'status':'CANCELLED','reason':'user_interrupted','items':[]}
                 self.storage.clear_retry(umo,day.isoformat())
                 self.storage.audit(umo,'plan','SAVED' if items else 'SAVED_EMPTY','daily_plan_generated' if items else 'model_returned_empty_plan',ref)
                 return {'status':'SAVED' if items else 'EMPTY','reason':'daily_plan_generated' if items else 'model_returned_empty_plan','items':items,'target_count':target_count,'accounted_count':self._counted_opportunities(today_rows),'requested_count':count,'available_slots':len(times),'shortfall':max(0,count-len(items)),'model_diagnostics':plan_diag}
+            except PlanRevisionConflict:
+                self.storage.audit(umo,'plan','CANCELLED','plan_revision_conflict',ref)
+                return {'status':'CANCELLED','reason':'plan_revision_conflict','items':[]}
             except asyncio.TimeoutError:
                 reason='model_timeout'
             except ModelProviderError as exc:
@@ -681,7 +689,7 @@ class CompanionService:
             memory_text,memory_reason=await self.recall_memory(umo,{k:identity.get(k,'') or (bot_id if k=='bot_id' else '') for k in ('user_id','bot_id','platform')},'更新今日陪伴计划')
             weather_text,weather_reason=await self.weather.get(self.config.get('weather_city','广州'))
             self.memory_reasons[umo]=memory_reason; self.weather_reasons[umo]=weather_reason
-            dedup_reserved=list(previous)
+            dedup_reserved=self._reserved_for_replacement(previous,now_adjust)
             protected_topics=[r['topic'] for r in dedup_reserved if r.get('topic')]
             prompt=json.dumps({
                 'instruction':RULES, 'schema':ADJUSTMENT_SCHEMA,
@@ -736,6 +744,9 @@ class CompanionService:
                     logger.info('plan adjustment fill pass failed (%s)',type(fill_exc).__name__)
             finished=time.time()
             future=[row for row in future if row['planned_at']>finished]
+            reserved=self._reserved_for_replacement(self.storage.list_plan(umo,plan_date),finished)
+            future,dropped=deduplicate_opportunities(future,reserved,return_stats=True)
+            duplicate_filtered+=dropped
             if not self.allowed(umo) or self.local_now(umo).date().isoformat()!=plan_date:
                 self.storage.audit(umo,'adjustment','CANCELLED','adjustment_context_changed'); return
             if not future:
@@ -814,10 +825,11 @@ class CompanionService:
             self._ticks[umo]=task
             task.add_done_callback(lambda done,key=umo: self._ticks.pop(key,None) if self._ticks.get(key) is done else None)
 
-    async def start(self):
+    async def start(self, *, recover=True):
         if self.running: return
+        if recover: self.storage.recover()
         self._scheduler=asyncio.current_task()
-        self.storage.recover(); self.running=True
+        self.running=True
         try:
             while self.running:
                 try:
@@ -886,10 +898,16 @@ class CompanionService:
         if not gate and (not contact or contact['generation'] != row['generation']):
             gate = 'user_interrupted'
         if not gate:
-            gate = self.storage.evaluation_gate(oid, umo, **self._delivery_limits(contact))
+            limits = self._delivery_limits(contact)
+            gate = self.storage.evaluation_gate(oid, umo, **limits)
+            if gate == 'min_interval':
+                until = cooldown_until(contact, limits['min_interval'], limits['policy'])
+                if until < row['expires_at'] and self.storage.defer_evaluation(oid, until, 'interval_wait'):
+                    self.storage.audit(umo, 'delivery', 'RETRY_WAIT', 'interval_wait', oid)
+                    return False
         if not gate and contact['last_inbound'] and time.time() < contact['last_inbound'] + CHAT_GRACE_SECONDS:
             until = contact['last_inbound'] + CHAT_GRACE_SECONDS
-            if until < row['expires_at'] and self.storage.defer_chat(oid, until):
+            if until < row['expires_at'] and self.storage.defer_evaluation(oid, until, 'chat_wait'):
                 self.storage.audit(umo, 'delivery', 'RETRY_WAIT', 'chat_wait', oid)
                 return False
             gate = 'recent_chat'
@@ -1041,9 +1059,11 @@ class CompanionService:
         self._previews={k:v for k,v in self._previews.items() if v['umo']!=umo}
         token=uuid.uuid4().hex
         result['preview_token']=token
-        result['replaceable_count']=sum(1 for r in self.storage.list_plan(umo,result['plan_date']) if r['status']=='PENDING' and r.get('planned_at',0)>now)
-        result['preserved_count']=sum(1 for r in self.storage.list_plan(umo,result['plan_date']) if not (r['status']=='PENDING' and r.get('planned_at',0)>now))
-        self._previews[token]={'umo':umo,'plan_date':result['plan_date'],'generation':int(result['generation']),'plan_revision':int(result.get('plan_revision',0)),'items':result['items'],'summary':result.get('summary',''),'target_count':result.get('target_count',0),'accounted_count':result.get('accounted_count',0),'requested_count':result.get('requested_count',0),'shortfall':result.get('shortfall',0),'expires_at':now+600}
+        rows=self.storage.list_plan(umo,result['plan_date'])
+        reserved=self._reserved_for_replacement(rows,now)
+        result['replaceable_count']=len(rows)-len(reserved)
+        result['preserved_count']=len(reserved)
+        self._previews[token]={'preserved_ids':{r['opportunity_id'] for r in reserved},'umo':umo,'plan_date':result['plan_date'],'generation':int(result['generation']),'plan_revision':int(result.get('plan_revision',0)),'items':result['items'],'summary':result.get('summary',''),'target_count':result.get('target_count',0),'accounted_count':result.get('accounted_count',0),'requested_count':result.get('requested_count',0),'shortfall':result.get('shortfall',0),'expires_at':now+600}
         return result
     async def apply_preview(self,umo,token):
         async with self.lock(umo):
@@ -1063,7 +1083,11 @@ class CompanionService:
             items=[r for r in payload['items'] if float(r.get('planned_at',0))>now and float(r.get('expires_at',0))>now]
             if not items: return {'status':'REJECTED','reason':'preview_slots_expired'}
             before=self.storage.list_plan(umo,payload['plan_date'])
-            preserved=sum(1 for r in before if not (r['status']=='PENDING' and r.get('planned_at',0)>now))
+            reserved=self._reserved_for_replacement(before,now)
+            if ({r['opportunity_id'] for r in reserved} != payload['preserved_ids']
+                    or len(deduplicate_opportunities(items,reserved)) != len(items)):
+                self.storage.audit(umo,'preview_apply','CANCELLED','plan_changed_after_preview')
+                return {'status':'REJECTED','reason':'plan_changed_after_preview'}
             try:
                 saved=self.storage.save_plan(umo,payload['plan_date'],items,payload['summary'],now=now,expected_generation=payload['generation'],expected_revision=payload['plan_revision'],return_details=True)
             except PlanRevisionConflict:

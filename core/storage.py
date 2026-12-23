@@ -58,6 +58,8 @@ class MissStorage:
                 CREATE INDEX IF NOT EXISTS idx_miss_due ON opportunities(status, planned_at);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_miss_attempt ON opportunities(attempt_id) WHERE attempt_id IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS by_contact ON opportunities(umo, plan_date);
+                CREATE INDEX IF NOT EXISTS idx_miss_confirmed ON opportunities(umo, updated_at)
+                    WHERE status='SENT_CONFIRMED';
                 CREATE TABLE IF NOT EXISTS contacts(
                     umo TEXT PRIMARY KEY, frequency TEXT NOT NULL DEFAULT '均衡', enabled INTEGER NOT NULL DEFAULT 1,
                     timezone TEXT, preference TEXT NOT NULL DEFAULT '', last_inbound REAL NOT NULL DEFAULT 0,
@@ -353,13 +355,13 @@ class MissStorage:
                              (status, str(reason)[:100], time.time(), opportunity_id))
             return bool(cur.rowcount)
 
-    def defer_chat(self, opportunity_id, until):
+    def defer_evaluation(self, opportunity_id, until, reason):
         # Defer the same claim, never create another opportunity or spend quota.
         with self.conn(True) as db:
             return bool(db.execute(
-                "UPDATE opportunities SET status='PENDING',reason='chat_wait',next_evaluation_at=?,updated_at=? "
+                "UPDATE opportunities SET status='PENDING',reason=?,next_evaluation_at=?,updated_at=? "
                 "WHERE opportunity_id=? AND status='PROCESSING' AND expires_at>?",
-                (until, time.time(), opportunity_id, until)).rowcount)
+                (reason, until, time.time(), opportunity_id, until)).rowcount)
 
     def retry_model_timeout(self, opportunity_id, now=None, max_attempts=3, *, calls=1):
         """Persist bounded retries for model evaluation only, never platform sends."""
@@ -435,6 +437,12 @@ class MissStorage:
         with self.conn(True) as db:
             db.execute('INSERT INTO audits(at,umo_hash,stage,status,reason,ref) VALUES(?,?,?,?,?,?)',
                        (time.time(), self.safe_hash(umo), str(stage)[:40], str(status)[:40], str(reason)[:120], str(ref)[:120]))
+
+    def last_confirmed_at(self, umo):
+        # last_sent also tracks unknown deliveries for cooldown, not for receipts.
+        with self.conn() as db:
+            return db.execute("SELECT MAX(updated_at) FROM opportunities WHERE umo=? AND status='SENT_CONFIRMED'",
+                              (umo,)).fetchone()[0]
 
     def daily_usage(self, umo, plan_date):
         with self.conn() as db:

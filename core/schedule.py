@@ -77,12 +77,16 @@ def contact_pause(c, cfg):
     return ''
 
 
+def cooldown_until(c, seconds, policy):
+    multiplier = 2 ** min(c['unanswered'], 5) if policy == 'progressive' else 1
+    return c['last_sent'] + seconds * multiplier if c['last_sent'] else 0
+
+
 def pause_reason(c,cfg,now):
     pause = contact_pause(c, cfg)
     if pause: return pause
     if now-c['last_inbound']<cfg.get('active_minutes',5)*60: return 'recent_chat'
     policy=normalize_unanswered_policy(cfg.get('unanswered_policy','pause'))
     if policy=='off': return ''
-    multiplier=2**min(c['unanswered'],5) if policy=='progressive' else 1
-    if c['last_sent'] and now-c['last_sent']<cfg.get('min_interval_minutes',30)*60*multiplier: return 'min_interval'
+    if now < cooldown_until(c, cfg.get('min_interval_minutes',30)*60, policy): return 'min_interval'
     return ''

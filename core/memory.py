@@ -13,6 +13,9 @@ class MemoryCompanionBridge:
     def __init__(self, context, config, contacts=None):
         self.context, self.config, self.contacts = context, config, contacts
 
+    def _max_chars(self):
+        return max(100,min(6000,int(self.config.get('memory_max_chars',1800))))
+
     def _grant_for(self, umo):
         value = self.config.get('livingmemory_grants', self.config.get('livingmemory_grant', ''))
         if isinstance(value, str):
@@ -46,7 +49,7 @@ class MemoryCompanionBridge:
                 hits=await service.recent(grant=grant,origin=umo,
                     limit=max(1,min(20,int(self.config.get('memory_count',6)))))
             if not isinstance(hits,list): return '', 'livingmemory_invalid_response'
-            texts=[]; remaining=max(100,min(6000,int(self.config.get('memory_max_chars',1800))))
+            texts=[]; remaining=self._max_chars()
             for hit in hits or []:
                 text=hit.get('text','') if isinstance(hit,dict) else ''
                 if not isinstance(text,str) or not text.strip(): continue
@@ -97,8 +100,9 @@ class MemoryCompanionBridge:
                 session={**fields,'session_id':umo,'scope':'private','group_id':'','persona_id':persona_id,'message_text':query,'strict_session_only':True}
                 normalize=getattr(service,'session_context_from_bridge',None); allowed=getattr(service,'_scope_feature_enabled',None)
                 if callable(normalize) and callable(allowed) and not await asyncio.to_thread(lambda: allowed(normalize(session),'recall')): return '', 'memory_permission_denied'
-                result=await compose(query=query,top_k=max(1,min(25,int(self.config.get('memory_count',6)))),max_chars=1800,session_context=session)
-                return (result[:1800] if isinstance(result,str) else ''),'memory_ok'
+                max_chars=self._max_chars()
+                result=await compose(query=query,top_k=max(1,min(25,int(self.config.get('memory_count',6)))),max_chars=max_chars,session_context=session)
+                return (result[:max_chars] if isinstance(result,str) else ''),'memory_ok'
         except TimeoutError: return '', 'memory_timeout'
         except PermissionError: return '', 'memory_permission_denied'
         except Exception: return '', 'memory_bridge_error'

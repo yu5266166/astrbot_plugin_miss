@@ -135,6 +135,8 @@ class CoreTest(unittest.TestCase):
     b=svc.public_model_diagnostics('qq:FriendMessage:b','adjustment')
     self.assertEqual((a['response_chars'],a['purpose']),(10,'plan'))
     self.assertEqual((b['response_chars'],b['purpose']),(10,'adjustment'))
+    await svc.call_model('x','qq:FriendMessage:a','delivery')
+    self.assertEqual(svc.last_model_diagnostics['purpose'],'delivery')
   asyncio.run(run())
 
  def test_unknown_delivery_no_retry_and_no_history(self):

@@ -19,7 +19,7 @@ body{background:radial-gradient(ellipse at 12% 0%,#eeedff 0,transparent 31%),var
 .live-copy #memory-connection{white-space:normal;overflow-wrap:anywhere;max-width:320px;line-height:1.55}
 
 .reply-progress{margin:12px 0;padding:10px 14px;background:#f4f6fa;color:#536079;border-radius:12px;font-size:14px;font-weight:600;line-height:1.6;font-variant-numeric:tabular-nums}
-.reply-progress::before{content:"";display:inline-block;width:8px;height:8px;margin-right:9px;border-radius:50%;background:currentColor;vertical-align:1px}
+.reply-progress strong::before{content:"";display:inline-block;width:8px;height:8px;margin-right:9px;border-radius:50%;background:currentColor;vertical-align:1px}
 .reply-progress.ok{background:#edf9f4;color:#137458}
 .reply-progress.near{background:#fff5e5;color:#9a520a}
 .reply-progress.paused{background:#fff0f1;color:#ae3246}
@@ -27,3 +27,16 @@ body{background:radial-gradient(ellipse at 12% 0%,#eeedff 0,transparent 31%),var
 .audit-tools select{width:auto;min-width:132px}
 .audit span{overflow-wrap:anywhere}
 @media(max-width:650px){.activity .panel-heading{align-items:stretch;flex-direction:column;gap:12px}.audit-tools select{flex:1;min-width:0}.reply-progress{font-size:13px}}
+
+.reply-progress{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 12px;overflow-wrap:anywhere}
+.reply-progress strong{font-size:15px;min-width:0}
+.reply-progress b{font-size:18px;margin:0 3px}
+.reply-progress small,.reply-times{flex-basis:100%;font-size:13px;font-weight:500}
+.reply-times{display:flex;gap:2px 18px;flex-wrap:wrap}
+.metric strong,footer span{overflow-wrap:anywhere}
+@media(max-width:480px){.reply-progress strong{flex-basis:100%}.reply-times{flex-direction:column}.plan-controls select{min-width:0}}
+
+#confirm-dialog{box-sizing:border-box;width:min(410px,calc(100% - 32px));padding:24px;border:1px solid #dbe4ee;border-radius:18px;color:#203552;background:#fff;box-shadow:0 18px 60px #142f5429}
+#confirm-dialog::backdrop{background:#18315355}
+#confirm-dialog p{line-height:1.7;color:#53657b;overflow-wrap:anywhere;margin:14px 0 22px}
+.confirm-actions{display:flex;justify-content:flex-end;gap:10px}

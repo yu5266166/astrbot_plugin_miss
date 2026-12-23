@@ -8,23 +8,82 @@ function time(v){if(!v)return '—';return new Date(Number(v)*1000).toLocaleStri
 function notice(text,bad=false){$('notice').textContent=text;$('notice').style.color=bad?'#d46e73':'#6b67dc'}
 function modeOptions(selected){return [['少聊','少聊 · 目标4次'],['均衡','均衡 · 目标7次'],['多聊','多聊 · 目标12次'],['超多聊','超多聊 · 目标30次']].map(([v,l])=>`<option value="${v}" ${selected===v?'selected':''}>${l}</option>`).join('')}
 let lastAuditScope=null, statusSeq=0, planSeq=0, auditSeq=0, memorySeq=0, contactsSeq=0;
+function contactFor(umo){return contacts.find(c=>c.umo===umo)}
+function contactName(c){
+ if(!c)return '当前联系人';
+ const name=c.display_name||c.masked_id;
+ const same=contacts.filter(x=>(x.display_name||x.masked_id)===name);
+ return same.length>1?`${name} · ${c.platform} ${c.masked_id} · ${c.contact_key.slice(-4)}`:name;
+}
+function verifyContact(umo,key){
+ const expected=umo?contactFor(umo)?.contact_key:'';
+ if((umo&&!expected)||key!==expected)throw Error('联系人信息不匹配，请刷新页面。');
+}
 function renderProgress(c,active=true){
  const el=$('reply-progress');
  el.className='reply-progress';
  if(!c){el.textContent=$('plan-contact').value?'暂时无法读取联系状态':'请选择联系人';return}
  const n=Number(c.unanswered), limit=Number(c.unanswered_limit), policy=c.unanswered_policy;
  let label='正常联系', tone='ok';
- if(c.pause_reason){label=c.pause_reason==='admin_paused'?'管理员已暂停':c.pause_reason==='quiet_request'?'对方要求安静':'已暂停';tone='paused'}
+ if(c.pause_reason){label=c.pause_reason==='admin_paused'?'管理员已暂停':c.pause_reason==='quiet_request'?'对方要求安静':'已暂停主动联系';tone='paused'}
  else if(!active){label='主动消息已关闭';tone='inactive'}
  else if(policy==='progressive'){label='逐步降低联系频率'}
  else if(policy==='off'){label='不因未回复暂停'}
  else if(n>0 && n===limit-1)tone='near';
  el.className+=' '+tone;
- el.textContent=label+' · 连续未回复 '+n+(policy==='pause'?'/'+limit:' 次')+(c.pause_reason==='unanswered_limit'?'，等待对方发言':'');
+ const name=contactName(contactFor($('plan-contact').value));
+ const count=policy==='pause'?`${n} / ${limit}`:String(n);
+ el.innerHTML=`<strong>${esc(name)} · ${label}</strong><span>连续未回复 <b>${count}</b> 次</span>
+   ${c.pause_reason==='unanswered_limit'?'<small>已达到未回复上限，等待对方再次发言。</small>':''}
+   <div class="reply-times"><span>最近确认送达：${esc(time(c.last_confirmed_at))}</span><span>最近回复：${esc(time(c.last_inbound))}</span></div>`;
 }
-async function loadStatus(){const seq=++statusSeq;try{const selected=$('plan-contact')?.value||'';const d=await get('status',selected?{umo:selected}:{});if(seq!==statusSeq)return;renderProgress(d.selected_contact,d.enabled&&d.auto_send);$('autosend').textContent=d.auto_send?'已开启':'已关闭';$('enabled-tip').textContent=d.enabled?'插件运行中':'插件已停用';$('whitelist').textContent=`${d.whitelist_count} 位`;$('enabled-contacts').textContent=`${d.enabled_contacts} 位已启用`;$('today-plan').textContent=`${d.today_opportunities} 个`;$('today-sent').textContent=`今日已发送或结果未知 ${d.today_sent} 次 · 暂停 ${d.paused_contacts} 位`;$('weather-city').textContent=d.weather_city||'未配置';$('weather-state').textContent=(d.weather_status?reasonLabel(d.weather_status):'等待请求');$('state').textContent=d.enabled?'运行中':'已停用';const m=d.memory_connection||{};const memoryText=memoryStatus(m);$('memory-connection').textContent=memoryText;$('live-dot').style.background=d.enabled?'#35b98b':'#d77878'}catch{if(seq!==statusSeq)return;renderProgress(null);$('state').textContent='状态读取失败';$('memory-connection').textContent='记忆插件：状态读取失败';$('live-dot').style.background='#d77878'}}
-function renderPlanContacts(){$('memory-result').textContent='';const el=$('plan-contact');const selected=el.value;el.innerHTML=contacts.length?contacts.map(c=>`<option value="${esc(c.umo)}">${esc(c.display_name||c.masked_id)} · ${esc(c.platform)} ${c.enabled?'':'（已暂停）'}</option>`).join(''):'<option value="">请先添加私聊联系人</option>';if(contacts.some(c=>c.umo===selected))el.value=selected}
-function renderContacts(){const list=$('contact-list');$('contact-total').textContent=`${contacts.length} 位`;renderPlanContacts();if(!contacts.length){list.innerHTML='<div class="empty">还没有添加联系人。选择上方的私聊会话开始设置；群聊不会出现在这里。</div>';return}list.innerHTML=contacts.map((c,i)=>`<div class="contact-card" data-index="${i}"><div class="contact-main"><div class="row"><input class="contact-name-input" value="${esc(c.display_name)}" maxlength="40" aria-label="专属称呼"><select class="contact-frequency" aria-label="每日联系频率">${modeOptions(c.frequency)}</select></div><div class="contact-meta">${esc(c.platform)} · ID ${esc(c.masked_id)} · 精确绑定私聊会话 ${c.enabled?'':'· 当前暂停'}</div></div><div class="contact-actions"><button class="small-button save-contact">保存</button><button class="small-button toggle-contact">${c.enabled?'暂停':'启用'}</button><button class="small-button danger remove-contact">移除</button></div></div>`).join('');list.querySelectorAll('.contact-card').forEach(card=>{const c=contacts[Number(card.dataset.index)];card.querySelector('.save-contact').onclick=async()=>{try{await post('contact',{umo:c.umo,display_name:card.querySelector('.contact-name-input').value.trim(),frequency:card.querySelector('.contact-frequency').value});notice('联系人称呼与频率已保存。');await refreshContacts()}catch(e){notice(e.message||'保存失败',true)}};card.querySelector('.toggle-contact').onclick=async()=>{try{await post('contact',{umo:c.umo,enabled:!c.enabled});await refreshContacts();notice(c.enabled?'该联系人已暂停':'该联系人已重新启用')}catch(e){notice(e.message||'操作失败',true)}};card.querySelector('.remove-contact').onclick=async()=>{if(!confirm(`确定移除“${c.display_name||c.masked_id}”？移除后不会再向此私聊发送主动消息。`))return;try{await post('contacts/remove',{umo:c.umo});await refreshContacts();notice('联系人已移除')}catch(e){notice(e.message||'移除失败',true)}}})}
+async function loadStatus(){
+ const seq=++statusSeq, selected=$('plan-contact').value;
+ try{
+  const d=await get('status',selected?{umo:selected}:{});
+  if(seq!==statusSeq||selected!==$('plan-contact').value)return;
+  verifyContact(selected,d.selected_umo);
+  renderProgress(d.selected_contact,d.enabled&&d.auto_send);
+  $('autosend').textContent=d.auto_send?'已开启':'已关闭';
+  $('enabled-tip').textContent=d.enabled?'插件运行中':'插件已停用';
+  $('whitelist').textContent=`${d.whitelist_count} 位`;
+  $('enabled-contacts').textContent=`${d.enabled_contacts} 位已启用`;
+  $('today-plan').textContent=`${d.today_opportunities} 个`;
+  $('today-sent').textContent=`今日已发送或结果未知 ${d.today_sent} 次 · 暂停 ${d.paused_contacts} 位`;
+  $('weather-city').textContent=d.weather_city||'已禁用';
+  $('weather-state').textContent=reasonLabel(d.weather_status);
+  $('weather-footer').textContent=d.weather_city?`天气数据：Open-Meteo · 配置城市：${d.weather_city}`:'天气已禁用（未配置城市）';
+  $('state').textContent=d.enabled?'运行中':'已停用';
+  $('memory-connection').textContent=memoryStatus(d.memory_connection);
+  $('live-dot').style.background=d.enabled?'#35b98b':'#d77878';
+ }catch{
+  if(seq!==statusSeq||selected!==$('plan-contact').value)return;
+  renderProgress(null);
+  for(const id of ['autosend','enabled-tip','whitelist','enabled-contacts','today-plan','today-sent','weather-city','weather-state','weather-footer'])$(id).textContent='—';
+  $('state').textContent='状态读取失败';$('memory-connection').textContent='记忆插件：状态读取失败';$('live-dot').style.background='#d77878';
+ }
+}
+function renderPlanContacts(){$('memory-result').textContent='';const el=$('plan-contact');const selected=el.value;el.innerHTML=contacts.length?contacts.map(c=>`<option value="${esc(c.umo)}">${esc(contactName(c))} · ${esc(c.platform)} ${c.enabled?'':'（已暂停）'}</option>`).join(''):'<option value="">请先添加私聊联系人</option>';if(contacts.some(c=>c.umo===selected))el.value=selected}
+let cancelConfirmation=null;
+function askConfirmation(title,text){
+ if(cancelConfirmation)cancelConfirmation();
+ const dialog=$('confirm-dialog');
+ $('confirm-title').textContent=title;$('confirm-text').textContent=text;
+ return new Promise(resolve=>{
+  const finish=ok=>{
+   if(cancelConfirmation!==cancel)return;
+   cancelConfirmation=null;
+   $('confirm-accept').onclick=$('confirm-cancel').onclick=dialog.oncancel=null;
+   dialog.close();resolve(ok);
+  };
+  const cancel=()=>finish(false);
+  cancelConfirmation=cancel;
+  $('confirm-cancel').onclick=cancel;$('confirm-accept').onclick=()=>finish(true);
+  dialog.oncancel=e=>{e.preventDefault();cancel()};
+  dialog.showModal();
+ });
+}
+function renderContacts(){const list=$('contact-list');$('contact-total').textContent=`${contacts.length} 位`;renderPlanContacts();if(!contacts.length){list.innerHTML='<div class="empty">还没有添加联系人。选择上方的私聊会话开始设置；群聊不会出现在这里。</div>';return}list.innerHTML=contacts.map((c,i)=>`<div class="contact-card" data-index="${i}"><div class="contact-main"><div class="row"><input class="contact-name-input" value="${esc(c.display_name)}" maxlength="40" aria-label="专属称呼"><select class="contact-frequency" aria-label="每日联系频率">${modeOptions(c.frequency)}</select></div><div class="contact-meta">${esc(c.platform)} · ID ${esc(c.masked_id)} · 精确绑定私聊会话 ${c.enabled?'':'· 当前暂停'}</div></div><div class="contact-actions"><button class="small-button save-contact">保存</button><button class="small-button toggle-contact">${c.enabled?'暂停':'启用'}</button><button class="small-button danger remove-contact">移除</button></div></div>`).join('');list.querySelectorAll('.contact-card').forEach(card=>{const c=contacts[Number(card.dataset.index)];card.querySelector('.save-contact').onclick=async()=>{try{await post('contact',{umo:c.umo,display_name:card.querySelector('.contact-name-input').value.trim(),frequency:card.querySelector('.contact-frequency').value});notice('联系人称呼与频率已保存。');await refreshContacts()}catch(e){notice(e.message||'保存失败',true)}};card.querySelector('.toggle-contact').onclick=async()=>{try{await post('contact',{umo:c.umo,enabled:!c.enabled});await refreshContacts();notice(c.enabled?'该联系人已暂停':'该联系人已重新启用')}catch(e){notice(e.message||'操作失败',true)}};card.querySelector('.remove-contact').onclick=async()=>{if(!await askConfirmation('移除联系人',`确定移除“${c.display_name||c.masked_id}”？移除后不会再向此私聊发送主动消息。`)||!contacts.some(x=>x.umo===c.umo&&x.contact_key===c.contact_key))return;try{await post('contacts/remove',{umo:c.umo});await refreshContacts();notice('联系人已移除')}catch(e){notice(e.message||'移除失败',true)}}})}
 async function refreshContacts(preferred){
  const seq=++contactsSeq;
  const rows=await get('contacts');if(seq!==contactsSeq)return;
@@ -33,10 +92,13 @@ async function refreshContacts(preferred){
  await selectContact();
 }
 async function selectContact(){
+ if(cancelConfirmation)cancelConfirmation();
  ++planSeq; ++memorySeq;
  currentPreviewToken='';$('apply-preview').hidden=true;$('apply-preview').disabled=false;
  $('check-memory').disabled=false;$('memory-result').textContent='';
  $('memory-connection').textContent='记忆插件：正在读取…';
+ $('weather-state').textContent='正在读取…';
+ lastAuditScope=null;
  $('reply-progress').className='reply-progress';$('reply-progress').textContent='正在读取联系状态…';
  $('plan-date').textContent='今日正式行程';$('plan-count').textContent='—';
  $('contact-state').textContent='';$('timeline').className='timeline empty';
@@ -52,7 +114,9 @@ async function loadPlan(preview=false){
  const umo=$('plan-contact').value;if(!umo){notice('请先选择或添加一个陪伴联系人。',true);return}
  currentPreviewToken='';$('apply-preview').hidden=true;notice(preview?'正在生成新的陪伴行程…':'正在读取已保存的正式行程…');
  try{
-  const d=preview?await post('preview',{umo}):await get('plan',{umo});if(seq!==planSeq)return;if(d.error)throw Error(reasonLabel(d.error));
+  const d=preview?await post('preview',{umo}):await get('plan',{umo});if(seq!==planSeq||umo!==$('plan-contact').value)return;
+  verifyContact(umo,preview?d.contact_key:d.umo);
+  if(d.error)throw Error(reasonLabel(d.error));
   const rows=d.items||d.opportunities||[];
   if(preview&&d.status==='MODEL_ERROR'){ $('plan-date').textContent='预览生成失败 · '+friendlyReason(d.reason);$('plan-count').textContent='未生成';$('timeline').className='timeline empty';$('timeline').textContent='模型预览失败：'+friendlyReason(d.reason)+'。此次未修改正式行程、未发送，也未写入聊天历史。';notice('诊断结果：'+friendlyReason(d.reason),true);return }
   $('plan-date').textContent=preview?(d.reason==='no_remaining_slots'?'今日目标已完成或无剩余时段':'新行程预览（尚未应用）'):(d.date||'')+' · '+planStateLabel(d.plan_state,d.retry);
@@ -61,12 +125,16 @@ async function loadPlan(preview=false){
   $('timeline').innerHTML=rows.length?rows.map(x=>{const rationale=x.rationale||'旧计划无详细场景记录';const state=preview?'新方案 · 未保存':(activityStatus(x))+(x.reason?' · '+reasonLabel(x.reason):'')+(x.status==='PENDING'&&x.next_evaluation_at?' · 预计 '+time(x.next_evaluation_at)+' 再评估':'');let html='<div class="timeline-item"><time>'+esc(time(x.planned_at))+'</time><div><div class="topic">'+esc(x.topic||'轻量陪伴机会')+'</div><div class="reason">角色场景与关怀思路：'+esc(rationale)+'</div><div class="status">计划状态：'+esc(state)+'</div>';if(preview&&x.draft)html+='<div class="status">仅供预览的文案：'+esc(x.draft)+'</div>';return html+'</div></div>'}).join(''):emptyPlanMessage(preview,d);
   const c=d.contact||{};if(!preview)$('contact-state').innerHTML='<span>每日规划目标 <b>'+esc(c.frequency||'—')+' · '+Number(d.target_count||0)+' 次</b></span><span>今日已发送或未知 <b>'+Number(c.daily_sent||0)+' 次</b></span><span>已计入目标 <b>'+Number(d.accounted_count||0)+' 次</b></span><span>计划缺口 <b>'+Number(d.shortfall||0)+' 次</b></span><span>记忆 <b>'+esc(reasonLabel(d.memory_degradation||'not_checked'))+'</b></span><span>天气 <b>'+esc(reasonLabel(d.weather_degradation||'not_checked'))+'</b></span>';
   if(preview&&d.preview_token&&rows.length){currentPreviewToken=d.preview_token;currentPreviewReplaceable=Number(d.replaceable_count||0);currentPreviewPreserved=Number(d.preserved_count||0);$('apply-preview').hidden=false;notice('预览已生成：'+rows.length+' 个机会；将替换 '+currentPreviewReplaceable+' 条未来待处理行程，保留 '+currentPreviewPreserved+' 条其他记录。确认后生效。')}else notice(preview?'当前没有可替换的新行程；正式计划未改变。':'已读取正式行程；未调用模型。');
- }catch(e){if(seq!==planSeq)return;if(!preview)$('timeline').textContent='无法读取正式行程';notice(e.message||'读取失败',true)}
+ }catch(e){if(seq!==planSeq)return;$('plan-count').textContent='—';$('plan-date').textContent='读取失败';$('timeline').className='timeline empty';$('timeline').textContent=preview?'未能读取预览，正式行程未改变。':'无法读取正式行程';notice(e.message||'读取失败',true)}
 }
-async function applyPreview(){const umo=$('plan-contact').value,token=currentPreviewToken;if(!umo||!token)return;const n=Number(($('plan-count').textContent.match(/预览 (\d+)/)||[])[1]||0);if(!confirm('确认应用本次预览？将新增 '+n+' 个机会并替换 '+currentPreviewReplaceable+' 条未来待处理行程；已发送、发送中、正在评估、投递未知和已评估记录共 '+currentPreviewPreserved+' 条会保留。'))return;const seq=++planSeq;
+async function applyPreview(){const umo=$('plan-contact').value,token=currentPreviewToken;if(!umo||!token)return;const n=Number(($('plan-count').textContent.match(/预览 (\d+)/)||[])[1]||0);const pendingSeq=planSeq;
+ if(!await askConfirmation('替换未来行程','将新增 '+n+' 个机会并替换 '+currentPreviewReplaceable+' 条未来待处理行程；已发送、发送中、正在评估、投递未知和已评估记录共 '+currentPreviewPreserved+' 条会保留。'))return;
+ if(pendingSeq!==planSeq||umo!==$('plan-contact').value||token!==currentPreviewToken)return;
+ const seq=++planSeq;
  try{
   $('apply-preview').disabled=true;
-  const r=await post('preview/apply',{umo,preview_token:token});if(seq!==planSeq)return;
+  const r=await post('preview/apply',{umo,preview_token:token});if(seq!==planSeq||umo!==$('plan-contact').value)return;
+  verifyContact(umo,r.contact_key);
   const applied=r.status==='APPLIED';
   const message=applied?'正式行程已替换：新增 '+r.scheduled_count+' 个机会，保留 '+r.preserved_count+' 条既有记录。':'未应用预览：'+friendlyReason(r.reason)+'。请重新生成预览。';
   await Promise.all([loadPlan(),loadStatus(),loadAudits()]);
@@ -93,7 +161,9 @@ async function checkMemory(){
  button.disabled=true;output.textContent='正在检测所选联系人的记忆连接…';
  try{
   const result=await post('memory/check',{umo});
-  if(seq===memorySeq)output.textContent=result.error?'该联系人不可用，请检查是否已启用。':memoryStatus(result);
+  if(seq!==memorySeq||umo!==$('plan-contact').value)return;
+  verifyContact(umo,result.contact_key);
+  output.textContent=result.error?'该联系人不可用，请检查是否已启用。':memoryStatus(result);
   if(seq===memorySeq)await loadStatus();
  }catch{if(seq===memorySeq)output.textContent='检测失败，请检查联系人是否已启用及页面连接。'}
  finally{if(seq===memorySeq)button.disabled=false}
@@ -222,7 +292,7 @@ const reasonLabels = {
   "memory_persona_unavailable": "未取得当前人格",
   "memory_scope_denied": "仅支持已授权私聊",
   "memory_ok": "记忆读取成功",
-  "weather_not_configured": "未配置城市",
+  "weather_not_configured": "天气已禁用",
   "weather_cached": "已使用缓存",
   "weather_ok": "已更新",
   "weather_city_not_found": "未找到城市",
@@ -286,6 +356,7 @@ const reasonLabels = {
   "jev_not_configured": "尚未配置 JEV",
   "jev_invalid_endpoint": "JEV 服务地址无效",
   "jev_rate_limited": "JEV 请求过于频繁",
+  "interval_wait": "等待最短主动间隔结束",
   "chat_wait": "刚收到消息，稍后再评估",
   "recent_chat": "仍在聊天，暂不插话",
   "quiet_request": "对方希望暂时安静",
@@ -347,13 +418,17 @@ async function loadAudits(){
  const scope=all?'all':umo;
  if(lastAuditScope!==scope){lastAuditScope=scope;el.textContent='正在读取活动记录…'}
  try{
-  const rows=await get('audits',all?{}:{umo});if(seq!==auditSeq)return;
+  const result=await get('audits',all?{scoped:'1'}:{umo,scoped:'1'});
+  if(seq!==auditSeq||umo!==$('plan-contact').value||all!==($('audit-scope').value==='all'))return;
+  if(all){if(result.contact_key!=='all')throw Error('活动范围不匹配')}
+  else verifyContact(umo,result.contact_key);
+  const rows=result.rows;
   el.className='audit-list';
   el.innerHTML=rows.length?rows.slice(0,10).map(x=>`<div class="audit"><time>${esc(time(x.at))}</time><span>${all?esc(x.contact_label)+' · ':''}${esc(stageLabel(x.stage))} · ${esc(activityStatus(x))}</span><strong>${esc(auditDetail(x))}</strong></div>`).join(''):'<div class="empty">暂时没有需要关注的活动记录。</div>';
  }catch{if(seq===auditSeq)el.textContent='暂时无法读取活动记录。'}
 }
 document.addEventListener('DOMContentLoaded',async()=>{
- $('add-contact').onclick=addContact;$('load').onclick=()=>loadPlan(false);$('preview').onclick=()=>loadPlan(true);
+ $('add-contact').onclick=addContact;$('load').onclick=selectContact;$('preview').onclick=()=>loadPlan(true);
  $('apply-preview').onclick=applyPreview;$('refresh-audit').onclick=loadAudits;$('audit-scope').onchange=loadAudits;
  $('check-memory').onclick=checkMemory;$('plan-contact').onchange=selectContact;
  await Promise.all([refreshContacts().catch(()=>notice('无法读取联系人',true)),loadOptions()]);
