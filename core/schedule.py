@@ -7,7 +7,7 @@ WINDOWS = ('07:30-11:00','11:00-17:00','17:00-22:00')
 
 def normalize_unanswered_policy(value):
     value=str(value or 'pause').strip().lower()
-    if value in {'pause','暂停','达到次数后暂停，直到对方发言','达到次数后暂停,直到对方发言'}: return 'pause'
+    if value.replace(',', '，') in {'pause','暂停','达到次数后暂停，直到对方发言','达到次数后暂停，直到对方回复或次日零点'}: return 'pause'
     if value in {'progressive','渐进降频','逐步降低联系频率'}: return 'progressive'
     if value in {'off','disabled','关闭','不暂停','不因未回复暂停'}: return 'off'
     return 'pause'

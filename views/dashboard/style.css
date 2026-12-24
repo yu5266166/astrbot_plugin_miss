@@ -28,7 +28,13 @@ body{background:radial-gradient(ellipse at 12% 0%,#eeedff 0,transparent 31%),var
 .audit span{overflow-wrap:anywhere}
 @media(max-width:650px){.activity .panel-heading{align-items:stretch;flex-direction:column;gap:12px}.audit-tools select{flex:1;min-width:0}.reply-progress{font-size:13px}}
 
-.reply-progress{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 12px;overflow-wrap:anywhere}
+.reply-progress{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;overflow-wrap:anywhere;padding:14px 16px}
+.reply-progress progress{appearance:none;border:none;background:#0001;accent-color:currentColor;flex-basis:100%;width:100%;height:5px;border-radius:4px;overflow:hidden}
+.reply-progress progress::-webkit-progress-bar{background:transparent}
+.reply-progress progress::-webkit-progress-value{background:currentColor;border-radius:4px}
+.reply-progress progress::-moz-progress-bar{background:currentColor}
+.reply-progress.inactive{background:#f3f5f7;color:#526070}
+.metric em,.plan-panel .panel-heading p{overflow-wrap:anywhere;white-space:normal;line-height:1.55}
 .reply-progress strong{font-size:15px;min-width:0}
 .reply-progress b{font-size:18px;margin:0 3px}
 .reply-progress small,.reply-times{flex-basis:100%;font-size:13px;font-weight:500}

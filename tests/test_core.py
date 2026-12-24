@@ -318,8 +318,9 @@ class CoreTest(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    store=MissStorage(Path(d)/'finish-idempotent.db'); umo='qq:FriendMessage:once'
    store.ensure_contact(umo,in_whitelist=True); stamp=time.time()
-   store.save_plan(umo,'2026-12-19',[{'planned_at':stamp-1,'expires_at':stamp+1000}],now=stamp-2)
-   row=store.list_plan(umo,'2026-12-19')[0]; store.claim(row['opportunity_id'],now=stamp)
+   day=store.get_contact(umo)['unanswered_date']
+   store.save_plan(umo,day,[{'planned_at':stamp-1,'expires_at':stamp+1000}],now=stamp-2)
+   row=store.list_plan(umo,day)[0]; store.claim(row['opportunity_id'],now=stamp)
    attempt,reason=store.reserve_delivery(row['opportunity_id'],umo,0,9999999999,10,0,now=stamp)
    self.assertIsNotNone(attempt,reason)
    self.assertTrue(store.finish(row['opportunity_id'],'SENT_CONFIRMED','receipt','m-1'))
@@ -366,7 +367,7 @@ class CoreTest(unittest.TestCase):
    store.schedule_retry(umo,day.isoformat(),deadline,deadline,'model_timeout')
    before=datetime(2026,12,19,21,59,tzinfo=zone)
    after=datetime(2026,12,19,22,0,tzinfo=zone)
-   self.assertEqual(store.plan_state(umo,before,[],store.get_retry(umo,day.isoformat())),'RETRY_WAIT')
+   self.assertEqual(store.plan_state(umo,before,[],store.get_retry(umo,day.isoformat())),'RETRY_EXHAUSTED')
    self.assertEqual(store.plan_state(umo,after,[],store.get_retry(umo,day.isoformat())),'RETRY_EXHAUSTED')
 
  def test_persistent_plan_retry_backoff(self):
@@ -649,6 +650,8 @@ class CoreTest(unittest.TestCase):
    store.save_plan(umo,local.date().isoformat(),[{'planned_at':planned,'expires_at':planned+1800,'topic':'窗邊的雨聲','rationale':'角色在窗邊聽雨，想起對方喜歡安靜的夜色。','draft':'不可對外讀取的草稿'}])
    calls=[]
    class Service:
+    def visible_plan_state(self,contact,local,rows,retry): return store.plan_state(umo,local,rows,retry)
+    def plan_time(self): return local.time()
     def allowed(self,target): return target==umo
     def local_now(self,target): return local
     def _counted_opportunities(self,rows): return CompanionService._counted_opportunities(rows)

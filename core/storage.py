@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import contextmanager
 
@@ -19,7 +20,8 @@ class PlanRevisionConflict(RuntimeError):
 class MissStorage:
     """Independent SQLite store. Conversation text is never retained here."""
 
-    def __init__(self, db_path):
+    def __init__(self, db_path, default_timezone='Asia/Shanghai'):
+        self.default_timezone = default_timezone or 'Asia/Shanghai'
         self.db_path = os.fspath(db_path)
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         self._lock = threading.RLock()
@@ -71,6 +73,7 @@ class MissStorage:
                     stage TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '');
             """)
             self._add_columns(db, 'contacts', {
+                'unanswered_date': "TEXT NOT NULL DEFAULT ''",
                 'user_id': "TEXT NOT NULL DEFAULT ''", 'bot_id': "TEXT NOT NULL DEFAULT ''",
                 'platform': "TEXT NOT NULL DEFAULT ''", 'generation': 'INTEGER NOT NULL DEFAULT 0',
                 'evaluate_at': 'REAL NOT NULL DEFAULT 0', 'topic': "TEXT NOT NULL DEFAULT ''",
@@ -118,16 +121,57 @@ class MissStorage:
 
     def ensure_contact(self, umo, frequency='均衡', timezone=None, display_name=None, in_whitelist=False):
         with self.conn(True) as db:
-            db.execute('INSERT INTO contacts(umo,frequency,timezone,display_name,in_whitelist) VALUES(?,?,?,?,?) ON CONFLICT(umo) DO NOTHING',
-                       (umo, frequency, timezone, str(display_name or ''), int(bool(in_whitelist))))
+            day = self.local_time({'timezone': timezone}, time.time()).date().isoformat()
+            db.execute('INSERT INTO contacts(umo,frequency,timezone,display_name,in_whitelist,unanswered_date) VALUES(?,?,?,?,?,?) ON CONFLICT(umo) DO NOTHING',
+                       (umo, frequency, timezone, str(display_name or ''), int(bool(in_whitelist)), day))
             if in_whitelist:
                 db.execute('UPDATE contacts SET in_whitelist=1 WHERE umo=?',(umo,))
         return self.get_contact(umo)
 
+    def local_time(self, contact, stamp):
+        try:
+            zone = ZoneInfo(contact.get('timezone') or self.default_timezone)
+        except (ZoneInfoNotFoundError, ValueError, TypeError):
+            zone = ZoneInfo('Asia/Shanghai')
+        return datetime.fromtimestamp(stamp, zone)
+
+    def _daily_contact(self, db, row, stamp, *, persist=False):
+        contact = dict(row)
+        local = self.local_time(contact, stamp)
+        day = local.date().isoformat()
+        if contact['unanswered_date'] == day:
+            return contact
+        # Use the send instant, not the original plan's timezone or a delayed receipt.
+        start = local.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+        count = db.execute('''SELECT COUNT(*) FROM opportunities
+            WHERE umo=? AND status='SENT_CONFIRMED'
+            AND COALESCE(reserved_at, updated_at)>=? AND COALESCE(reserved_at, updated_at)<?
+            AND COALESCE(reserved_at, updated_at)>?''',
+            (contact['umo'], start.timestamp(), (start+timedelta(days=1)).timestamp(), contact['last_inbound'])).fetchone()[0]
+        if persist:
+            db.execute('UPDATE contacts SET unanswered=?, unanswered_date=? WHERE umo=?',
+                       (count, day, contact['umo']))
+        contact.update(unanswered=count, unanswered_date=day)
+        return contact
+
     def get_contact(self, umo):
         with self.conn() as db:
             row = db.execute('SELECT * FROM contacts WHERE umo=?', (umo,)).fetchone()
-            return dict(row) if row else None
+            return self._daily_contact(db, row, time.time()) if row else None
+
+    def roll_days(self):
+        # Re-read under the write lock only for contacts crossing midnight.
+        now = time.time()
+        with self.conn() as db:
+            stale = [r['umo'] for r in db.execute('SELECT umo,timezone,unanswered_date FROM contacts')
+                     if r['unanswered_date'] != self.local_time(dict(r), now).date().isoformat()]
+        if stale:
+            with self.conn(True) as db:
+                now = time.time()
+                for umo in stale:
+                    row = db.execute('SELECT * FROM contacts WHERE umo=?', (umo,)).fetchone()
+                    if row:
+                        self._daily_contact(db, row, now, persist=True)
 
     def set_contact_options(self, umo, frequency=None, enabled=None, timezone=None, preference=None, display_name=None, in_whitelist=None):
         aliases = {'low': '少聊', 'balanced': '均衡', 'high': '多聊', 'very_high': '超多聊'}
@@ -148,6 +192,8 @@ class MissStorage:
             if value is not None:
                 updates.append(f'{key}=?'); values.append(value)
         if updates:
+            if timezone is not None:
+                updates.append("unanswered_date=''")
             values.append(umo)
             with self.conn(True) as db:
                 db.execute(f"UPDATE contacts SET {','.join(updates)} WHERE umo=?", values)
@@ -157,7 +203,8 @@ class MissStorage:
         with self.conn() as db:
             query="SELECT * FROM contacts WHERE in_whitelist=1 AND umo LIKE '%:FriendMessage:%'"
             if enabled_only: query += ' AND enabled=1'
-            return [dict(r) for r in db.execute(query+' ORDER BY display_name,umo')]
+            now = time.time()
+            return [self._daily_contact(db, r, now) for r in db.execute(query+' ORDER BY display_name,umo')]
 
     def set_memory_state(self, umo, state, plugin='', reason='', checked_at=None):
         self.ensure_contact(umo)
@@ -203,7 +250,7 @@ class MissStorage:
         if self.has_plan(umo, day):
             return 'SAVED' if rows else 'SAVED_EMPTY'
         if retry:
-            if local.hour >= 22 or local.timestamp() >= retry['deadline']:
+            if local.hour >= 22 or max(local.timestamp(),retry['next_retry']) >= retry['deadline']:
                 return 'RETRY_EXHAUSTED'
             return 'RETRY_DUE' if local.timestamp() >= retry['next_retry'] else 'RETRY_WAIT'
         return 'NO_REMAINING_SLOTS' if local.hour >= 22 else 'NOT_GENERATED'
@@ -233,6 +280,9 @@ class MissStorage:
                 bot_id=CASE WHEN excluded.bot_id='' THEN contacts.bot_id ELSE excluded.bot_id END,
                 platform=CASE WHEN excluded.platform='' THEN contacts.platform ELSE excluded.platform END''',
                 (umo, stamp, str(user_id or ''), str(bot_id or ''), str(platform or '')))
+            row = db.execute('SELECT timezone FROM contacts WHERE umo=?', (umo,)).fetchone()
+            day = self.local_time(dict(row), stamp).date().isoformat()
+            db.execute('UPDATE contacts SET unanswered_date=? WHERE umo=?', (day, umo))
             if quiet:
                 db.execute('UPDATE contacts SET paused=1 WHERE umo=?', (umo,))
             # Only a currently-due/claimed evaluation is invalidated. Future daily opportunities remain scheduled.
@@ -339,7 +389,8 @@ class MissStorage:
             if row['expires_at']<=now: return 'expired'
             contact=db.execute('SELECT * FROM contacts WHERE umo=?',(umo,)).fetchone()
             if not contact: return 'contact_missing'
-            gate=pause_reason(dict(contact),{'active_minutes':0,'unanswered_policy':policy,'unanswered_limit':unanswered_limit,'min_interval_minutes':min_interval/60},now)
+            contact = self._daily_contact(db, contact, now)
+            gate=pause_reason(contact,{'active_minutes':0,'unanswered_policy':policy,'unanswered_limit':unanswered_limit,'min_interval_minutes':min_interval/60},now)
             if gate: return gate
             used=db.execute("SELECT COUNT(*) n FROM opportunities WHERE umo=? AND plan_date=? AND status IN ('SENDING','SENT_CONFIRMED','DELIVERY_UNKNOWN')",(umo,row['plan_date'])).fetchone()['n']
             if used>=int(max_count): return 'daily_limit'
@@ -403,7 +454,8 @@ class MissStorage:
                 return None, 'expired'
             if db.execute("SELECT 1 FROM opportunities WHERE umo=? AND status='SENDING'", (umo,)).fetchone():
                 return None, 'delivery_in_progress'
-            gate = pause_reason(dict(contact), {'active_minutes': 0, 'unanswered_policy': policy,
+            contact = self._daily_contact(db, contact, now, persist=True)
+            gate = pause_reason(contact, {'active_minutes': 0, 'unanswered_policy': policy,
                 'unanswered_limit': unanswered_limit, 'min_interval_minutes': min_interval / 60}, now)
             if gate:
                 return None, gate
@@ -421,16 +473,24 @@ class MissStorage:
         with self.conn(True) as db:
             if status not in {'SEND_FAILED','DELIVERY_UNKNOWN','SENT_CONFIRMED'}:
                 raise ValueError('invalid_delivery_status')
-            row = db.execute("SELECT umo,generation FROM opportunities WHERE opportunity_id=? AND status='SENDING'", (opportunity_id,)).fetchone()
+            row = db.execute("SELECT umo,generation,COALESCE(reserved_at,updated_at) AS sent_at FROM opportunities WHERE opportunity_id=? AND status='SENDING'", (opportunity_id,)).fetchone()
             if not row:
                 return False
+            now = time.time()
+            # Roll before recording this receipt so a migration cannot count it twice.
+            contact = db.execute('SELECT * FROM contacts WHERE umo=?', (row['umo'],)).fetchone()
+            if contact:
+                self._daily_contact(db, contact, now, persist=True)
             db.execute('UPDATE opportunities SET status=?,reason=?,delivery_ref=?,draft=\'\',updated_at=? WHERE opportunity_id=?',
-                       (status, str(reason)[:100], str(delivery_ref or '')[:200], time.time(), opportunity_id))
+                       (status, str(reason)[:100], str(delivery_ref or '')[:200], now, opportunity_id))
             if status == 'SENT_CONFIRMED':
-                db.execute('UPDATE contacts SET last_sent=?,unanswered=unanswered+(generation=?) WHERE umo=?', (time.time(), row['generation'], row['umo']))
+                sent_day = self.local_time(dict(contact),row['sent_at']).date().isoformat() if contact else None
+                db.execute('''UPDATE contacts SET last_sent=?, unanswered=unanswered+
+                    CASE WHEN generation=? AND unanswered_date=? THEN 1 ELSE 0 END WHERE umo=?''',
+                    (now, row['generation'], sent_day, row['umo']))
             elif status == 'DELIVERY_UNKNOWN':
                 # Charge quota and cooldown, but never infer an unanswered message without confirmation.
-                db.execute('UPDATE contacts SET last_sent=? WHERE umo=?', (time.time(), row['umo']))
+                db.execute('UPDATE contacts SET last_sent=? WHERE umo=?', (now, row['umo']))
             return True
 
     def audit(self, umo, stage, status, reason, ref=''):

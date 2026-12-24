@@ -1,4 +1,5 @@
 import asyncio, re, time
+from collections import Counter
 from contextlib import suppress
 from pathlib import Path
 from astrbot.api import logger
@@ -32,7 +33,7 @@ def flatten_config(value):
                 out[key]=item
     walk(value); return out
 
-@register('astrbot_plugin_miss','黎漫漫','我想你了（主动消息）','2.0.17')
+@register('astrbot_plugin_miss','黎漫漫','我想你了（主动消息）','2.0.18')
 class MissStar(Star):
     def __init__(self,context:Context,config:dict):
         super().__init__(context); self.context=context; self.config=flatten_config(config or {})
@@ -54,6 +55,7 @@ class MissStar(Star):
                 if not self.storage.get_contact(umo):
                     self.storage.ensure_contact(umo,self.config.get('default_frequency','均衡（最多7次）'),in_whitelist=True)
         self.storage.recover()
+        self.storage.roll_days()
         if self.config.get('enabled', True):
             self.task = asyncio.create_task(self.service.start(recover=False))
 
@@ -92,6 +94,8 @@ class MissStar(Star):
         policy, limit = reply_policy(self.config)
         reason = contact_pause(contact, self.config)
         return {'enabled': bool(contact['enabled']), 'unanswered': contact['unanswered'],
+                'unanswered_date': contact['unanswered_date'],
+                'timezone': str(self.storage.local_time(contact,time.time()).tzinfo),
                 'last_inbound': contact['last_inbound'],
                 'last_confirmed_at': self.storage.last_confirmed_at(contact['umo']),
                 'unanswered_policy': policy, 'unanswered_limit': limit,
@@ -109,11 +113,16 @@ class MissStar(Star):
     async def api_status(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)
         contacts=self.storage.list_contacts()
-        summaries=[]
+        totals=Counter()
+        waiting=0
         for contact in contacts:
-            day=self.service.local_now(contact['umo']).date().isoformat()
+            day=contact['unanswered_date']
             rows=self.storage.list_plan(contact['umo'],day)
-            summaries.append((contact,rows,day))
+            totals.update(r['status'] for r in rows)
+            retry=self.storage.get_retry(contact['umo'],day)
+            if retry:
+                local=self.storage.local_time(contact,time.time())
+                waiting+=self.service.visible_plan_state(contact,local,rows,retry) in ('RETRY_WAIT','RETRY_DUE')
         selected_umo=str(request.query.get('umo') or '')
         selected = next((c for c in contacts if c['umo'] == selected_umo), None)
         if selected_umo and not selected:
@@ -122,11 +131,13 @@ class MissStar(Star):
         selected_memory = self.service.public_memory_connection(selected_umo) if selected else self.service.public_memory_connection()
         return json_response({'enabled':bool(self.config.get('enabled',True)),'auto_send':bool(self.config.get('auto_send',True)),
             'whitelist_count':len(contacts),'enabled_contacts':sum(bool(c['enabled']) for c in contacts),
-            'today_opportunities':sum(len(rows) for _,rows,_ in summaries),
-            'today_sent':sum(self.storage.daily_usage(c['umo'],day) for c,_,day in summaries),
+            'today_opportunities':sum(totals.values()),
+            'today_sent':totals['SENT_CONFIRMED']+totals['SENDING']+totals['DELIVERY_UNKNOWN'],
+            'today_confirmed':totals['SENT_CONFIRMED'],'today_unknown':totals['DELIVERY_UNKNOWN'],
+            'today_sending':totals['SENDING'],
             'paused_contacts':sum(bool(contact_pause(c, self.config)) for c in contacts),
             'selected_contact':self._reply_status(selected) if selected else None,
-            'contacts_waiting_retry':sum(bool(self.storage.get_retry(c['umo'],day)) for c,_,day in summaries),
+            'contacts_waiting_retry':waiting,
             'delivery_mode':'active' if self.config.get('auto_send',True) else 'preview_only',
             'jev_enabled':bool(self.config.get('jev_enabled',True)),
             'weather_city':city,
@@ -153,17 +164,19 @@ class MissStar(Star):
         plan_date=now.date().isoformat(); retry=self.storage.get_retry(umo,plan_date)
         mode=contact.get('frequency','均衡'); target_count=daily_limit(mode)
         accounted_count=self.service._counted_opportunities(rows)
-        has_plan=self.storage.has_plan(umo,plan_date)
-        plan_state=self.storage.plan_state(umo,now,rows,retry)
+        plan_state=self.service.visible_plan_state(contact,now,rows,retry)
         plan_diagnostics=self.service.public_model_diagnostics(umo,'plan')
         if plan_state=='SAVED' and plan_diagnostics.get('underfill_reason')=='duplicate_topic_filtered':
             plan_state='SAVED_UNDERFILLED'
-        public_contact['daily_sent']=self.storage.daily_usage(umo,plan_date)
+        counts=Counter(r['status'] for r in rows)
+        public_contact.update(daily_confirmed=counts['SENT_CONFIRMED'],daily_unknown=counts['DELIVERY_UNKNOWN'],
+            daily_sending=counts['SENDING'],daily_sent=counts['SENT_CONFIRMED']+counts['SENDING']+counts['DELIVERY_UNKNOWN'])
         public_contact['frequency']=contact.get('frequency','均衡')
         pending_count=sum(1 for r in rows if r.get('status')=='PENDING' and r.get('expires_at',0)>now.timestamp())
         shortfall=max(0,target_count-accounted_count-pending_count)
         public_retry={'next_retry_at':retry['next_retry'],'last_reason':retry['last_reason'],'attempts':retry['attempts']} if retry else None
         return json_response({'date':plan_date,'umo':self.storage.safe_hash(umo),'opportunities':rows,'contact':public_contact,
+            'daily_plan_time':self.service.plan_time().strftime('%H:%M'),
             'plan_state':plan_state,'retry':public_retry,'target_count':target_count,'accounted_count':accounted_count,'shortfall':shortfall,
             'underfill_reason':plan_diagnostics.get('underfill_reason',''),'memory_degradation':self.service.memory_reasons.get(umo,'not_checked'),'memory_connection':self.service.public_memory_connection(umo),'weather_degradation':self._weather(umo)[1],'model_diagnostics':plan_diagnostics,'adjustment_diagnostics':self.service.public_model_diagnostics(umo,'adjustment')})
 
@@ -172,7 +185,7 @@ class MissStar(Star):
         data=await request.json(default={}); umo=str(data.get('umo') or '') if isinstance(data,dict) else ''
         if not self.service.allowed(umo): return json_response({'error':'not_whitelisted'},status_code=400)
         result=await self.service.preview(umo)
-        return json_response({**result, 'contact_key': self.storage.safe_hash(umo)})
+        return json_response({**result, 'timezone':str(self.service.local_now(umo).tzinfo), 'contact_key': self.storage.safe_hash(umo)})
 
     async def api_preview_apply(self):
         if not self._authorized(): return json_response({'error':'authentication_required'},status_code=403)

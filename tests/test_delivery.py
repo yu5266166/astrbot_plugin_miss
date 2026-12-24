@@ -303,19 +303,22 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         await self.svc.inbound(event)
         self.assertEqual(self.db.get_contact(self.umo)['paused'], 0)
 
-    async def test_restart_new_day_and_replan_keep_custom_limit(self):
+    async def test_restart_new_day_and_replan_reset_custom_limit(self):
         self.svc.config['unanswered_limit'] = 1
         await self.svc.deliver(self.plan())
+        self.db.save_plan(self.umo,self.day,[])
+        self.assertEqual(MissStorage(self.path).get_contact(self.umo)['unanswered'],1)
         self.now += 86400
         self.db = self.svc.storage = MissStorage(self.path)
         self.db.recover()
         self.day = '2026-12-22'
         self.db.save_plan(self.umo, self.day, [])
         self.db.save_plan(self.umo, self.day, [dict(planned_at=self.now, topic='新书')])
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'],0)
         await self.svc.deliver(self.row())
-        self.assertEqual(self.row()['reason'], 'unanswered_limit')
-        self.svc.call_model.assert_awaited_once()
-        self.send.assert_awaited_once()
+        self.assertEqual(self.row()['status'], 'SENT_CONFIRMED')
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'],1)
+        self.assertEqual(self.send.await_count,2)
 
     async def test_non_pausing_policies_respect_cooldown(self):
         from astrbot_plugin_miss.core.schedule import contact_pause, pause_reason
@@ -412,6 +415,22 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['reason'] for r in await get('audits',a)], ['unanswered_limit'])
         self.assertEqual([r['reason'] for r in await get('audits',b)], ['model_no_new_topic'])
         self.assertEqual([r['contact_label'] for r in await get('audits')], ['…5678','小雨'])
+        star.config.update(enabled=True,daily_plan_time='11:05')
+        self.assertEqual((await get('plan',a))['plan_state'],'UNANSWERED_LIMIT')
+        plan=await get('plan',b)
+        self.assertEqual((plan['plan_state'],plan['daily_plan_time']),('WAITING_START','11:05'))
+        star.config['daily_plan_time']='08:00'
+        star.storage.schedule_retry(b,self.day,self.now+300,self.now+300,'model_timeout')
+        self.assertEqual((await get('status',b))['contacts_waiting_retry'],0)
+        star.storage.schedule_retry(b,self.day,self.now+300,self.now+600,'model_timeout')
+        self.assertEqual((await get('status',b))['contacts_waiting_retry'],1)
+        star.storage.save_plan(b,self.day,[dict(planned_at=self.now-i*600,topic=s) for i,s in enumerate(['SENDING','DELIVERY_UNKNOWN','SENT_CONFIRMED'])])
+        with star.storage.conn(True) as db:
+            db.execute('UPDATE opportunities SET status=topic WHERE umo=?',(b,))
+        stats=await get('status',b)
+        self.assertEqual([stats[k] for k in ('today_confirmed','today_unknown','today_sending','contacts_waiting_retry')],[1,1,1,0])
+        contact=(await get('plan',b))['contact']
+        self.assertEqual([contact[k] for k in ('daily_confirmed','daily_unknown','daily_sending')],[1,1,1])
         star.storage.set_contact_options(b,enabled=False)
         self.assertEqual((await get('plan',b))['contact']['pause_reason'],'admin_paused')
         star.storage.inbound(a,quiet=True)
@@ -448,13 +467,13 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         db = MissStorage(self.path)
         db.recover()
         self.assertEqual(db.last_confirmed_at(self.umo),confirmed)
-        self.assertEqual(db.get_contact(self.umo)['unanswered'],1)
+        self.assertEqual(db.get_contact(self.umo)['unanswered'],0)
         self.assertEqual(db.get_contact(self.umo)['last_sent'],self.now)
         other='other:FriendMessage:demo'
         db.ensure_contact(other,in_whitelist=True)
         self.assertIsNone(db.last_confirmed_at(other))
         db.inbound(other)
-        self.assertEqual(db.get_contact(self.umo)['unanswered'],1)
+        self.assertEqual(db.get_contact(self.umo)['unanswered'],0)
         db.inbound(self.umo)
         self.assertEqual(db.get_contact(self.umo)['unanswered'],0)
         self.assertEqual(db.last_confirmed_at(self.umo),confirmed)
@@ -542,12 +561,98 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((contact['unanswered'],contact['enabled']), (0,0))
         self.assertFalse(self.svc._tasks)
 
-    async def test_no_daily_generation_at_pause_limit(self):
-        self.svc.config['unanswered_limit']=1
+    async def test_daily_generation_after_midnight(self):
         await self.svc.deliver(self.plan())
-        self.now += 86400
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET unanswered=3')
+        def state():
+            return self.svc.visible_plan_state(self.db.get_contact(self.umo), self.svc.local_now(self.umo), [], None)
+        self.now = datetime(2026,12,22,0,0,tzinfo=self.zone).timestamp()
+        self.db.roll_days()
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'],0)
+        self.assertEqual(state(),'WAITING_START')
         await self.svc.ensure_daily_plan(self.umo)
         self.svc.call_model.assert_awaited_once()
+        self.now += 7*3600+1800
+        async def empty(*args,**kwargs):
+            self.assertEqual(state(),'GENERATING')
+            await asyncio.sleep(0)
+            return '{"opportunities":[],"summary":"休息"}'
+        self.svc.call_model.side_effect=empty
+        await asyncio.gather(*(self.svc.ensure_daily_plan(self.umo) for _ in range(3)))
+        self.assertEqual(state(),'SAVED_EMPTY')
+        calls=self.svc.call_model.await_count
+        await self.svc.ensure_daily_plan(self.umo)
+        self.assertEqual(self.svc.call_model.await_count,calls)
+        self.send.assert_awaited_once()
+
+    async def test_timezones_roll_independently_and_offline(self):
+        other='test:FriendMessage:west'
+        self.db.ensure_contact(other,timezone='America/New_York',in_whitelist=True)
+        self.now=datetime(2026,12,21,23,59,tzinfo=self.zone).timestamp()
+        self.db.roll_days()
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET unanswered=3')
+        self.now+=60
+        self.db.roll_days()
+        self.assertEqual(self.db.get_contact(self.umo)['unanswered'],0)
+        self.assertEqual(self.db.get_contact(other)['unanswered'],3)
+        self.now+=86400*4
+        restarted=MissStorage(self.path)
+        restarted.roll_days()
+        self.assertEqual(restarted.get_contact(other)['unanswered'],0)
+        self.assertEqual(restarted.get_contact(other)['unanswered_date'],'2026-12-25')
+
+    async def test_timezone_edit_rebuckets_confirmation_even_in_flight(self):
+        async def change_zone(*args):
+            self.db.set_contact_options(self.umo,timezone='America/Los_Angeles')
+            return {'message_id':'changed'}
+        self.send.side_effect=change_zone
+        await self.svc.deliver(self.plan())
+        c=self.db.get_contact(self.umo)
+        self.assertEqual((c['unanswered_date'],c['unanswered']),('2026-12-20',1))
+        for zone in ['Asia/Shanghai','America/Los_Angeles']:
+            self.db.set_contact_options(self.umo,timezone=zone)
+            self.db.roll_days()
+            self.assertEqual(self.db.get_contact(self.umo)['unanswered'],1)
+
+    async def test_late_confirmation_does_not_count_tomorrow(self):
+        self.now=datetime(2026,12,21,23,59,tzinfo=self.zone).timestamp()
+        async def late(*args):
+            self.now+=90
+            return {'message_id':'late'}
+        self.send.side_effect=late
+        await self.svc.deliver(self.plan())
+        self.assertEqual(self.row()['status'],'SENT_CONFIRMED')
+        c=self.db.get_contact(self.umo)
+        self.assertEqual((c['unanswered'],c['unanswered_date'],c['last_sent']),(0,'2026-12-22',self.now))
+
+    async def test_midnight_preserves_quiet_and_admin_pause(self):
+        other='test:FriendMessage:quiet'
+        self.db.ensure_contact(other,in_whitelist=True)
+        self.db.inbound(other,quiet=True)
+        self.db.set_contact_options(self.umo,enabled=False)
+        self.now+=86400
+        self.db.roll_days()
+        for umo,reason in ((self.umo,'ADMIN_PAUSED'),(other,'QUIET_REQUEST')):
+            self.assertEqual(self.svc.visible_plan_state(self.db.get_contact(umo),self.svc.local_now(umo),[],None),reason)
+            await self.svc.ensure_daily_plan(umo)
+        self.svc.call_model.assert_not_awaited()
+
+    async def test_upgrade_rebuilds_only_confirmations_after_reply(self):
+        await self.svc.deliver(self.plan())
+        self.now+=3600
+        self.db.inbound(self.umo)
+        self.now+=3600
+        self.db.save_plan(self.umo,self.day,[dict(planned_at=self.now-1,expires_at=self.now+300,topic='新书')])
+        await self.svc.deliver(self.db.list_plan(self.umo,self.day)[-1])
+        with self.db.conn(True) as db:
+            db.execute('UPDATE contacts SET unanswered=9')
+            db.execute('ALTER TABLE contacts DROP COLUMN unanswered_date')
+        for _ in range(2):
+            migrated=MissStorage(self.path)
+            migrated.roll_days()
+            self.assertEqual(migrated.get_contact(self.umo)['unanswered'],1)
 
     async def test_silence_after_timeout_uses_only_remaining_budget(self):
         self.svc.call_model.side_effect=[TimeoutError(),skip('unreplied_recent_proactive_message'),SEND]

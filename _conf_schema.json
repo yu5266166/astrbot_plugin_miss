@@ -25,7 +25,7 @@
           "daily_plan_time": {
             "type": "string",
             "default": "07:30",
-            "description": "每日计划生成时间；离线错过后上线补建当天剩余行程"
+            "description": "每日自动生成陪伴行程的时间，离线错过后自动补建"
           }
         }
       },
@@ -57,14 +57,14 @@
           "unanswered_limit": {
             "type": "int",
             "default": 3,
-            "description": "连续未回复达到该次数后暂停；只统计已确认送达的主动消息"
+            "description": "今日连续未回复达到指定次数后暂停，每日零点或对方回复后清零"
           },
           "unanswered_policy": {
             "type": "string",
-            "default": "达到次数后暂停，直到对方发言",
-            "description": "暂停含义：达到次数后停止主动消息，直到对方再次发言",
+            "default": "达到次数后暂停，直到对方回复或次日零点",
+            "description": "未回复策略：达到次数后暂停，直到对方回复或次日零点",
             "options": [
-              "达到次数后暂停，直到对方发言",
+              "达到次数后暂停，直到对方回复或次日零点",
               "逐步降低联系频率",
               "不因未回复暂停"
             ]

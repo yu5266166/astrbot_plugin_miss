@@ -2,7 +2,6 @@ from contextlib import asynccontextmanager
 import asyncio, json, time, re, uuid
 from difflib import SequenceMatcher
 from datetime import datetime
-from zoneinfo import ZoneInfo
 from astrbot.api import logger
 from .jev import SystemOneJev, JevError
 from .platforms import send_text, message_id
@@ -303,6 +302,8 @@ def parse_adjustment(text):
 
 class CompanionService:
     def __init__(self,context,config,storage):
+        self._generating = set()
+        storage.default_timezone = config.get('timezone') or 'Asia/Shanghai'
         self.context=context; self.config=config; self.storage=storage; self.jev=SystemOneJev(config); self.memory=MemoryCompanionBridge(context,config,storage.list_contacts); self.weather=OpenMeteo(); self.memory_reasons={}; self.weather_reasons={}; self._ticks={}
         self._locks={}; self._tasks={}; self._active_tasks=set(); self._previews={}; self.model_diagnostics={}; self.running=False
         self._scheduler=None
@@ -410,9 +411,28 @@ class CompanionService:
             return msgs[-count:]
         except Exception: return []
     def local_now(self,umo):
-        contact=self.storage.get_contact(umo) or {}; zone=contact.get('timezone') or self.config.get('timezone','Asia/Shanghai')
-        try: return datetime.now(ZoneInfo(zone))
-        except Exception: return datetime.now(ZoneInfo('Asia/Shanghai'))
+        return self.storage.local_time(self.storage.get_contact(umo) or {}, time.time())
+
+    def plan_time(self):
+        try:
+            return datetime.strptime(str(self.config.get('daily_plan_time', '07:30')).strip(), '%H:%M').time()
+        except ValueError:
+            return datetime.strptime('07:30', '%H:%M').time()
+
+    def visible_plan_state(self, contact, local, rows, retry):
+        state = self.storage.plan_state(contact['umo'], local, rows, retry)
+        if state in ('SAVED','SAVED_EMPTY','NO_REMAINING_SLOTS','RETRY_EXHAUSTED'):
+            return state
+        if not self.config.get('enabled', True):
+            return 'PLUGIN_DISABLED'
+        reason = contact_pause(contact, self.config)
+        if reason:
+            return reason.upper()
+        if (contact['umo'], local.date()) in self._generating:
+            return 'GENERATING'
+        if local.time() < self.plan_time():
+            return 'WAITING_START'
+        return state
     async def call_model(self, prompt, umo=None, purpose="model"):
         started = time.monotonic()
         diagnostic_key = (umo, purpose)
@@ -499,8 +519,12 @@ class CompanionService:
         async with self.work_slot(umo):
             if not self.allowed(umo): return {'status':'CANCELLED','reason':'not_whitelisted','items':[]}
             local=self.local_now(umo); day=local.date()
-            if scheduled and self.storage.plan_state(umo,local,[],self.storage.get_retry(umo,day.isoformat())) not in ('NOT_GENERATED','RETRY_DUE'):
-                return None
+            if scheduled:
+                contact = self.storage.get_contact(umo)
+                if not contact or contact_pause(contact, self.config) or local.time() < self.plan_time():
+                    return None
+                if self.storage.plan_state(umo,local,[],self.storage.get_retry(umo,day.isoformat())) not in ('NOT_GENERATED','RETRY_DUE'):
+                    return None
             contact=self.storage.get_contact(umo); generation=int((contact or {}).get('generation',0)); mode=contact.get('frequency') if contact else self.config.get('default_frequency','均衡（最多7次）')
             windows=[self.config.get(k,d) for k,d in [('morning_window',WINDOWS[0]),('day_window',WINDOWS[1]),('evening_window',WINDOWS[2])]]
             now_ts=time.time(); quiet=str(self.config.get('quiet_period','22:00-07:30'))
@@ -541,6 +565,8 @@ class CompanionService:
                 else:
                     self.model_diagnostics.setdefault((umo,'plan'),{}).update({'parse_outcome':'valid_json','repair_attempted':False})
                 plan_diag=self.public_model_diagnostics(umo,'plan')
+                if self.local_now(umo).date() != day:
+                    return {'status':'CANCELLED','reason':'plan_date_changed','items':[]}
                 raw=data['opportunities'][:count]; items=[]
                 seen=set()
                 for i,row in enumerate(raw):
@@ -570,6 +596,8 @@ class CompanionService:
                     except Exception as fill_exc:
                         logger.info('plan fill pass failed (%s)',type(fill_exc).__name__)
                 finished=time.time()
+                if self.local_now(umo).date() != day:
+                    return {'status':'CANCELLED','reason':'plan_date_changed','items':[]}
                 items=[r for r in items if r['planned_at']>finished]
                 reserved=self._reserved_for_replacement(self.storage.list_plan(umo,day.isoformat()),finished)
                 items,dropped=deduplicate_opportunities(items,reserved,return_stats=True)
@@ -787,12 +815,16 @@ class CompanionService:
         if self.storage.has_plan(umo,day): return None
         contact = self.storage.get_contact(umo)
         if not contact or contact_pause(contact, self.config): return None
-        hh,mm=(int(v) for v in self.config.get('daily_plan_time','07:30').split(':'))
-        if (local.hour,local.minute)<(hh,mm) or local.hour>=22: return None
+        if local.time() < self.plan_time() or local.hour>=22: return None
         retry=self.storage.get_retry(umo,day)
         if retry and (now<retry['next_retry'] or now>=retry['deadline']): return None
-        # Missed 07:30 or a prior provider failure: generate only slots remaining today.
-        return await self.generate_plan(umo, scheduled=True)
+        key = (umo, local.date())
+        if key in self._generating: return None
+        self._generating.add(key)
+        try:
+            return await self.generate_plan(umo, scheduled=True)
+        finally:
+            self._generating.discard(key)
 
     def _track(self, coroutine):
         task=asyncio.create_task(coroutine)
@@ -812,6 +844,7 @@ class CompanionService:
             self.storage.audit(umo,'scheduler','FAILED','contact_tick_error')
 
     def dispatch(self):
+        self.storage.roll_days()
         now=time.time()
         self.storage.expire_pending(now)
         due={}
@@ -1059,6 +1092,7 @@ class CompanionService:
         self._previews={k:v for k,v in self._previews.items() if v['umo']!=umo}
         token=uuid.uuid4().hex
         result['preview_token']=token
+        result['preview_expires_at']=now+600
         rows=self.storage.list_plan(umo,result['plan_date'])
         reserved=self._reserved_for_replacement(rows,now)
         result['replaceable_count']=len(rows)-len(reserved)

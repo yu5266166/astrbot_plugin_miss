@@ -39,7 +39,16 @@ for(const [n,tone] of [[0,'ok'],[1,'ok'],[2,'near'],[3,'paused']]){
   assert.ok(el('reply-progress').className.endsWith(tone));
   assert.ok(el('reply-progress').textContent.includes(`${n} / 3`));
 }
-assert.match(el('reply-progress').textContent,/等待对方再次发言/);
+assert.match(el('reply-progress').textContent,/今日连续未回复.*3 \/ 3[\s\S]*明日 00:00/);
+assert.match(el('reply-progress').innerHTML,/max="3" value="3"/);
+for(const pause_reason of ['quiet_request','admin_paused']){
+  renderProgress({unanswered:1,unanswered_limit:5,unanswered_policy:'pause',pause_reason});
+  assert.doesNotMatch(el('reply-progress').textContent,/00:00/);
+  assert.match(el('reply-progress').className,/inactive/);
+}
+assert.match(planStateLabel('WAITING_START',null,{daily_plan_time:'08:45'}),/08:45/);
+assert.match(context.time(1700000000,'Asia/Shanghai'),/06:13/);
+assert.match(context.time(1700000000,'America/New_York'),/17:13/);
 for(const policy of ['off','progressive']){
   renderProgress({unanswered:4,unanswered_limit:3,unanswered_policy:policy});
   assert.doesNotMatch(el('reply-progress').textContent,/已暂停|4\/3/);
@@ -83,17 +92,17 @@ loadAudits().then(async () => {
   assert.match(el('reply-progress').textContent,/2 \/ 3/);
   assert.match(el('memory-connection').textContent,/关闭/);
   assert.match(audits.innerHTML,/重新生成后送达/);
-  let wrong=false, count=1;
+  let wrong=false, count=1, day='2026-12-24';
   const calls=[];
   bridge.apiGet=async(path,{umo})=>{
     calls.push(path);
     const key=wrong?'hashB':'hash'+umo;
     return ({contacts:people,'contacts/options':[],status:{selected_umo:key,enabled:true,auto_send:true,
-      weather_city:umo==='A'?'杭州':'',weather_status:'weather_pending',selected_contact:{unanswered:count,
+      weather_city:umo==='A'?'杭州':'',weather_status:'weather_pending',selected_contact:{unanswered:count,unanswered_date:day,
         unanswered_limit:3,unanswered_policy:'pause',last_confirmed_at:umo==='A'?1700000000:1700090000}},
-      audits:{contact_key:key,rows},plan:{umo:key,opportunities:[{topic:'正式计划'}]}})[path];
+      audits:{contact_key:key,rows},plan:{umo:key,date:day,plan_state:'SAVED',opportunities:[{topic:'正式计划'}]}})[path];
   };
-  bridge.apiPost=async()=>({contact_key:wrong?'hashB':'hashA',preview_token:'test',items:[{topic:'预览方案'}]});
+  bridge.apiPost=async()=>({contact_key:wrong?'hashB':'hashA',plan_date:day,preview_token:'test',items:[{topic:'预览方案'}]});
   await ready();
   const progress=el('reply-progress');
   assert.match(progress.innerHTML,/&lt;小雨&gt;/);
@@ -123,6 +132,16 @@ loadAudits().then(async () => {
   el('plan-contact').value='A';await selectContact();await context.loadPlan(true);
   const confirmed=context.applyPreview();const accept=el('confirm-accept').onclick;accept();accept();await confirmed;
   assert.equal(applies,1);assert.match(el('timeline').textContent,/正式计划/);
+  await context.loadPlan(true);
+  const crossed=context.applyPreview();day='2026-12-25';count=0;await interval();await crossed;
+  assert.equal(el('confirm-dialog').open,false);assert.equal(applies,1);
+  assert.equal(el('apply-preview').hidden,true);assert.match(el('notice').textContent,/跨日/);
+  assert.match(progress.textContent,/0 \/ 3/);assert.match(el('timeline').textContent,/正式计划/);
+  calls.length=0;await interval();assert.deepEqual(calls.sort(),['audits','plan','status']);
+  const validGet=bridge.apiGet;
+  bridge.apiGet=async(path,q)=>{if(path==='plan')throw Error('网络中断');return validGet(path,q)};
+  await interval();assert.match(el('plan-date').textContent,/刷新失败/);assert.match(el('timeline').textContent,/正式计划/);
+  bridge.apiGet=validGet;await interval();assert.doesNotMatch(el('plan-date').textContent,/刷新失败/);
   await context.loadPlan(true);
   wrong=true;await selectContact();
   assert.match(progress.textContent,/无法读取/);assert.match(audits.textContent,/无法读取/);
